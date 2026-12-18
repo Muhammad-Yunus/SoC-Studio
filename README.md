@@ -23,7 +23,10 @@
 </div>
 
 <p align="center">
-  <img src="./docs/soc_studio_screenshot.jpg" alt="SoC Studio Screenshot" width="100%" />
+  <img src="./docs/soc_studio_screenshot.jpg" alt="SoC Studio Design Workbench" width="100%" />
+</p>
+<p align="center">
+  <img src="./docs/soc_studio_code_view.jpg" alt="SoC Studio Code View" width="100%" />
 </p>
 
 ## Features
@@ -49,7 +52,9 @@
 │   ├── install_full_stack_colab.sh  # Full-stack installer (LiteX, OSS CAD Suite, RISC-V GCC)
 │   ├── install_deps_ubuntu.sh       # Ubuntu / Debian / WSL2 setup script
 │   └── check_deps.sh                # Post-install dependency & LiteX verification script
-├── docs/soc_studio_screenshot.jpg   # Application screenshot
+├── docs/
+│   ├── soc_studio_screenshot.jpg    # Design workbench screenshot
+│   └── soc_studio_code_view.jpg     # Code view screenshot
 └── SoC_Studio_Colab_Runtime.ipynb   # Google Colab runtime notebook with ngrok hosting
 ```
 
