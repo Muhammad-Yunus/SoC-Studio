@@ -507,7 +507,7 @@ export function createDefaultPresetCanvas(projectId: number, variant: 'picorv32'
       x: 272,
       y: 80,
       width: 164,
-      height: 142,
+      height: 152,
       properties: {
         'Instance Name': isVex ? 'cpu_vexriscv' : 'cpu_picorv32',
         'Base Address': '0x00000000',
@@ -516,8 +516,8 @@ export function createDefaultPresetCanvas(projectId: number, variant: 'picorv32'
         'Interrupts': '32 lines',
       },
       ports: [
-        { id: 'wb_master', name: 'wb_master', side: 'right', kind: 'wishbone_master' },
-        { id: 'interrupts', name: 'interrupts[31:0]', side: 'right', kind: 'irq' },
+        { id: 'wb_master', name: 'wb_master', side: 'left', kind: 'wishbone_master' },
+        { id: 'interrupts', name: 'interrupts[31:0]', side: 'left', kind: 'irq' },
       ],
     },
     {

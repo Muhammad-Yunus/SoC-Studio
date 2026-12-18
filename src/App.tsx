@@ -429,79 +429,63 @@ export default function App() {
 
         {/* Middle Workbench (Left Block Library + Center Canvas/Code + Right Board & Properties) */}
         <div className="flex-1 flex min-h-0 overflow-hidden">
-          {activeTab === 'design' ? (
-            <>
-              <BlockLibrarySidebar
-                collapsed={libraryCollapsed}
-                onToggleCollapse={() => setLibraryCollapsed((v) => !v)}
-                onAddBlock={(item) => handleAddBlock(item)}
-              />
+          <BlockLibrarySidebar
+            collapsed={libraryCollapsed}
+            onToggleCollapse={() => setLibraryCollapsed((v) => !v)}
+            onAddBlock={(item) => handleAddBlock(item)}
+          />
 
-              <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
-                <SchematicCanvas
-                  blocks={blocks}
-                  nets={nets}
-                  pinMappings={pinMappings}
-                  selectedBlockId={selectedBlockId}
-                  highlightedPinId={highlightedPinId}
-                  toolMode={toolMode}
-                  onToolModeChange={setToolMode}
-                  onSelectBlock={setSelectedBlockId}
-                  onMoveBlock={handleMoveBlock}
-                  onDeleteBlock={handleDeleteBlock}
-                  onDropLibraryBlock={(item, x, y) => handleAddBlock(item, x, y)}
-                  onAddNet={handleAddNet}
-                  onProbeInspect={(msg) => {
-                    setBottomTab('terminal');
-                    appendLog('info', msg);
-                  }}
-                  onSelectPin={handleSelectPin}
-                />
-
-                <BottomPanelAndStatusBar
-                  projectId={activeProject.id}
-                  activeTab={bottomTab}
-                  onTabChange={setBottomTab}
-                  logs={logs}
-                  blocks={blocks}
-                  pinMappings={pinMappings}
-                  statusMessage={statusMessage}
-                  targetShortLabel={currentBoard.shortLabel}
-                  onClearLogs={() => setLogs([])}
-                  onRunTerminalCommand={handleTerminalCommand}
-                />
-              </main>
-
-              <RightBoardAndPropsSidebar
-                selectedBlock={selectedBlock}
+          <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+            {activeTab === 'design' ? (
+              <SchematicCanvas
+                blocks={blocks}
+                nets={nets}
                 pinMappings={pinMappings}
+                selectedBlockId={selectedBlockId}
                 highlightedPinId={highlightedPinId}
+                toolMode={toolMode}
+                onToolModeChange={setToolMode}
+                onSelectBlock={setSelectedBlockId}
+                onMoveBlock={handleMoveBlock}
+                onDeleteBlock={handleDeleteBlock}
+                onDropLibraryBlock={(item, x, y) => handleAddBlock(item, x, y)}
+                onAddNet={handleAddNet}
+                onProbeInspect={(msg) => {
+                  setBottomTab('terminal');
+                  appendLog('info', msg);
+                }}
                 onSelectPin={handleSelectPin}
-                onUpdateBlockProperty={handleUpdateBlockProperty}
-                onUpdatePinPackage={handleUpdatePinPackage}
               />
-            </>
-          ) : (
-            <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+            ) : (
               <CodeView
                 files={generatedFiles}
                 isGenerating={isGenerating}
                 onRegenerate={() => void handleGenerateCode()}
               />
-              <BottomPanelAndStatusBar
-                projectId={activeProject.id}
-                activeTab={bottomTab}
-                onTabChange={setBottomTab}
-                logs={logs}
-                blocks={blocks}
-                pinMappings={pinMappings}
-                statusMessage={statusMessage}
-                targetShortLabel={currentBoard.shortLabel}
-                onClearLogs={() => setLogs([])}
-                onRunTerminalCommand={handleTerminalCommand}
-              />
-            </div>
-          )}
+            )}
+
+            <BottomPanelAndStatusBar
+              projectId={activeProject.id}
+              activeTab={bottomTab}
+              onTabChange={setBottomTab}
+              logs={logs}
+              blocks={blocks}
+              pinMappings={pinMappings}
+              statusMessage={statusMessage}
+              targetShortLabel={currentBoard.shortLabel}
+              onClearLogs={() => setLogs([])}
+              onRunTerminalCommand={handleTerminalCommand}
+            />
+          </main>
+
+          <RightBoardAndPropsSidebar
+            selectedBlock={selectedBlock}
+            pinMappings={pinMappings}
+            highlightedPinId={highlightedPinId}
+            onSelectPin={handleSelectPin}
+            onUpdateBlockProperty={handleUpdateBlockProperty}
+            onUpdatePinPackage={handleUpdatePinPackage}
+          />
         </div>
 
         <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
