@@ -16,8 +16,13 @@ import { SettingsModal } from './components/SettingsModal.tsx';
 import { TopHeaderBar } from './components/TopHeaderBar.tsx';
 import {
   TARGET_BOARDS,
+  TANG_NANO_9K_BTN_POOL,
+  TANG_NANO_9K_LED_POOL,
   createDefaultPresetCanvas,
+  formatBytesShort,
+  parseSizeBytes,
 } from './lib/defaultProject.ts';
+import { TANG_NANO_9K_LVCMOS18_PINS } from './lib/propertyOptions.ts';
 import type {
   BuildLogEntry,
   BuildResult,
@@ -326,26 +331,255 @@ export default function App() {
     key: string,
     value: string | number | boolean,
   ) => {
+    const targetBlock = blocks.find((b) => b.id === blockId);
+    if (!targetBlock) return;
+    const nextProps = { ...targetBlock.properties, [key]: value };
+
+    // Dynamically update block visual fields (ports, subtitle, bodyLines, instanceName)
+    let nextPorts = targetBlock.ports;
+    let nextSubtitle = targetBlock.subtitle;
+    let nextBodyLines = targetBlock.bodyLines;
+
+    if (targetBlock.blockType === 'gpio_out' && key === 'Width (Bits)') {
+      const width = Math.max(1, Math.min(8, Math.round(Number(value) || 1)));
+      nextProps['Width (Bits)'] = width;
+      nextPorts = targetBlock.ports.map((pt) =>
+        pt.id === 'out'
+          ? { ...pt, name: width === 1 ? 'out' : `out[${width - 1}:0]` }
+          : pt,
+      );
+
+      // Sync real Tang Nano 9K LED pin mappings (Pin_LED_0 .. Pin_LED_{width-1})
+      setPinMappings((prev) => {
+        const otherPins = prev.filter((p) => p.blockId !== blockId);
+        const existingForBlock = prev
+          .filter((p) => p.blockId === blockId)
+          .sort((a, b) => a.id.localeCompare(b.id));
+        const nextForBlock: PinMapping[] = [];
+        for (let i = 0; i < width; i++) {
+          const prevPin = existingForBlock[i];
+          if (prevPin) {
+            nextForBlock.push({
+              ...prevPin,
+              signalName: `out[${i}]`,
+              pinLabel: `Pin_LED_${i}`,
+            });
+          } else {
+            const spec = TANG_NANO_9K_LED_POOL[i] ?? { pin: String(26 + i), ioStandard: 'LVCMOS33' as const };
+            nextForBlock.push({
+              id: `pin_led_${i}`,
+              projectId: activeProject.id,
+              blockId,
+              signalName: `out[${i}]`,
+              pinLabel: `Pin_LED_${i}`,
+              gpioName: `GPIO${spec.pin}`,
+              packagePin: `P${spec.pin}`,
+              ioStandard: spec.ioStandard,
+              direction: 'out',
+              side: 'right',
+              boardY: Math.min(86, 36 + i * 10),
+              iconKind: 'led',
+            });
+          }
+        }
+        return [...otherPins, ...nextForBlock];
+      });
+    } else if (targetBlock.blockType === 'gpio_in' && key === 'Width (Bits)') {
+      const width = Math.max(1, Math.min(6, Math.round(Number(value) || 1)));
+      nextProps['Width (Bits)'] = width;
+      nextPorts = targetBlock.ports.map((pt) =>
+        pt.id === 'in'
+          ? { ...pt, name: width === 1 ? 'in' : `in[${width - 1}:0]` }
+          : pt,
+      );
+      setPinMappings((prev) => {
+        const otherPins = prev.filter((p) => p.blockId !== blockId);
+        const existingForBlock = prev
+          .filter((p) => p.blockId === blockId)
+          .sort((a, b) => a.id.localeCompare(b.id));
+        const nextForBlock: PinMapping[] = [];
+        for (let i = 0; i < width; i++) {
+          const prevPin = existingForBlock[i];
+          if (prevPin) {
+            nextForBlock.push({
+              ...prevPin,
+              signalName: `in[${i}]`,
+            });
+          } else {
+            const spec = TANG_NANO_9K_BTN_POOL[i] ?? { pin: String(28 + i), ioStandard: 'LVCMOS33' as const };
+            nextForBlock.push({
+              id: `pin_${blockId}_in_${i}`,
+              projectId: activeProject.id,
+              blockId,
+              signalName: `in[${i}]`,
+              pinLabel: `Pin_IN_${i}`,
+              gpioName: `GPIO${spec.pin}`,
+              packagePin: `P${spec.pin}`,
+              ioStandard: spec.ioStandard,
+              direction: 'in',
+              side: 'left',
+              boardY: Math.min(86, 52 + i * 10),
+              iconKind: 'gpio',
+            });
+          }
+        }
+        return [...otherPins, ...nextForBlock];
+      });
+    } else if (
+      (targetBlock.blockType === 'uart' || targetBlock.blockType === 'timer') &&
+      key === 'Interrupt Line'
+    ) {
+      const irqNum = String(value).replace(/[^0-9]/g, '') || '0';
+      nextPorts = targetBlock.ports.map((pt) =>
+        pt.id === 'irq' ? { ...pt, name: `irq[${irqNum}]` } : pt,
+      );
+    } else if (targetBlock.blockType === 'memory_map') {
+      const romStr = String(nextProps['ROM Size'] ?? '32 KB (BRAM)');
+      const sramStr = String(nextProps['SRAM Size'] ?? '16 KB (BRAM)');
+      const rawFlash = String(nextProps['SPI Flash XIP'] ?? '4 MB @ 0x20000000');
+      const flashLine = /disabled/i.test(rawFlash)
+        ? 'SPI Flash: Disabled'
+        : `SPI Flash: ${rawFlash.split('@')[0].trim()} (XIP)`;
+      nextBodyLines = [
+        `ROM: ${romStr}`,
+        `SRAM: ${sramStr}`,
+        flashLine,
+      ];
+    } else if (
+      targetBlock.blockType === 'integrated_rom' ||
+      targetBlock.blockType === 'integrated_sram'
+    ) {
+      const sizeBytes = parseSizeBytes(
+        nextProps['Size (Bytes)'],
+        targetBlock.blockType === 'integrated_rom' ? 32768 : 16384,
+      );
+      const label = targetBlock.blockType === 'integrated_rom' ? 'ROM' : 'SRAM';
+      const memType = String(nextProps['Memory Type'] ?? 'BRAM');
+      nextBodyLines = [
+        `${label}: ${formatBytesShort(sizeBytes)} (${memType})`,
+        `Base: ${String(nextProps['Base Address'] ?? '0x00000000')}`,
+      ];
+    } else if (
+      targetBlock.blockType === 'spi_flash_xip' ||
+      targetBlock.blockType === 'hyperram'
+    ) {
+      const sizeText = String(
+        nextProps['Flash Size'] ?? nextProps['Capacity'] ?? '4 MB',
+      );
+      const label = targetBlock.blockType === 'spi_flash_xip' ? 'SPI Flash' : 'PSRAM';
+      nextBodyLines = [
+        `${label}: ${sizeText}`,
+        `Base: ${String(nextProps['Base Address'] ?? '0x20000000')}`,
+      ];
+    } else if (
+      targetBlock.blockType === 'picorv32' ||
+      targetBlock.blockType === 'vexriscv'
+    ) {
+      const variant = String(nextProps['CPU Variant'] ?? 'standard');
+      nextSubtitle = `cpu_type="${targetBlock.blockType}" (${variant})`;
+    } else if (
+      targetBlock.blockType === 'csr_storage' ||
+      targetBlock.blockType === 'csr_status'
+    ) {
+      const ctrlOff = String(nextProps['Ctrl Offset'] ?? '0x00');
+      const statusOff = String(nextProps['Status Offset'] ?? '0x04');
+      const rawW = String(nextProps['Register Width'] ?? nextProps['Width'] ?? '32');
+      const parsedW = parseInt(rawW.replace(/[^0-9]/g, ''), 10);
+      const regWidth = Math.max(8, Math.min(64, Number.isFinite(parsedW) ? parsedW : 32));
+      nextPorts = targetBlock.ports.map((pt) => {
+        if (pt.id === 'ctrl_reg') return { ...pt, name: `ctrl_reg_0 [${ctrlOff}]` };
+        if (pt.id === 'status_reg') return { ...pt, name: `status_reg_0 [${statusOff}]` };
+        if (pt.id === 'status') return { ...pt, name: `status_in[${regWidth - 1}:0]` };
+        return pt;
+      });
+    } else if (
+      (targetBlock.blockType === 'tang_nano_pin' ||
+        targetBlock.blockType === 'led' ||
+        targetBlock.blockType === 'button') &&
+      (key === 'Package Pin' || key === 'IO Standard' || key === 'Instance Name')
+    ) {
+      const digits = String(nextProps['Package Pin'] ?? '14').replace(/[^0-9]/g, '') || '14';
+      if (key === 'Package Pin') {
+        nextProps['IO Standard'] = TANG_NANO_9K_LVCMOS18_PINS.has(digits)
+          ? 'LVCMOS18'
+          : 'LVCMOS33';
+      }
+      const ioStd = nextProps['IO Standard'] === 'LVCMOS18' ? 'LVCMOS18' : 'LVCMOS33';
+      const inst = String(nextProps['Instance Name'] ?? targetBlock.instanceName);
+      setPinMappings((prev) => {
+        const exists = prev.some((p) => p.blockId === blockId);
+        if (!exists) {
+          return [
+            ...prev,
+            {
+              id: `pin_${blockId}`,
+              projectId: activeProject.id,
+              blockId,
+              signalName: targetBlock.blockType === 'button' ? 'btn_out' : 'pad',
+              pinLabel: inst,
+              gpioName: `GPIO${digits}`,
+              packagePin: `P${digits}`,
+              ioStandard: ioStd,
+              direction: targetBlock.blockType === 'button' ? 'in' : 'out',
+              side: targetBlock.blockType === 'button' ? 'left' : 'right',
+              boardY: 80,
+              iconKind: targetBlock.blockType === 'led' ? 'led' : 'gpio',
+            },
+          ];
+        }
+        return prev.map((p) =>
+          p.blockId === blockId
+            ? {
+                ...p,
+                pinLabel: inst,
+                gpioName: `GPIO${digits}`,
+                packagePin: `P${digits}`,
+                ioStandard: ioStd,
+              }
+            : p,
+        );
+      });
+    }
+
     setBlocks((prev) =>
-      prev.map((b) => {
-        if (b.id !== blockId) return b;
-        const nextProps = { ...b.properties, [key]: value };
-        return {
-          ...b,
-          instanceName: key === 'Instance Name' ? String(value) : b.instanceName,
-          properties: nextProps,
-        };
-      }),
+      prev.map((b) =>
+        b.id === blockId
+          ? {
+              ...b,
+              instanceName: key === 'Instance Name' ? String(value) : b.instanceName,
+              subtitle: nextSubtitle,
+              bodyLines: nextBodyLines,
+              ports: nextPorts,
+              properties: nextProps,
+            }
+          : b,
+      ),
     );
   };
 
   const handleUpdatePinPackage = (pinId: string, packagePin: string) => {
     const clean = packagePin.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);
     if (!clean) return;
+    const digits = clean.replace(/[^0-9]/g, '');
+    const normalizedPkg = digits ? `P${digits}` : clean;
+    const nextStd = digits
+      ? TANG_NANO_9K_LVCMOS18_PINS.has(digits)
+        ? 'LVCMOS18'
+        : 'LVCMOS33'
+      : undefined;
     setPinMappings((prev) =>
-      prev.map((p) => (p.id === pinId ? { ...p, packagePin: clean } : p)),
+      prev.map((p) =>
+        p.id === pinId
+          ? {
+              ...p,
+              packagePin: normalizedPkg,
+              gpioName: digits ? `GPIO${digits}` : p.gpioName,
+              ioStandard: nextStd ?? p.ioStandard,
+            }
+          : p,
+      ),
     );
-    appendLog('info', `Updated physical constraint ${pinId} -> [${clean}]`);
+    appendLog('info', `Updated physical constraint ${pinId} -> [${normalizedPkg}]`);
   };
 
   const handleSelectPin = (pin: PinMapping) => {

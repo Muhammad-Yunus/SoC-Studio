@@ -1,6 +1,10 @@
 import React, { useState } from 'react';
 import { ChevronDown, ChevronRight, Lightbulb, MapPin, Cpu, Zap } from 'lucide-react';
 import type { PinMapping, SchematicBlock } from '../types/soc.ts';
+import {
+  TANG_NANO_9K_ALL_PINS,
+  getPropertySelectSchema,
+} from '../lib/propertyOptions.ts';
 
 interface RightBoardAndPropsSidebarProps {
   selectedBlock: SchematicBlock | null;
@@ -24,7 +28,21 @@ const PIN_DISPLAY_ORDER: Record<string, number> = {
   pin_led_0: 4,
   pin_led_1: 5,
   pin_led_2: 6,
+  pin_led_3: 7,
+  pin_led_4: 8,
+  pin_led_5: 9,
+  pin_led_6: 10,
+  pin_led_7: 11,
 };
+
+function computePinCalloutY(idx: number, count: number): number {
+  if (count <= 3) {
+    return idx === 0 ? 60 : idx === 1 ? 73 : 124;
+  }
+  const minY = 34;
+  const maxY = 166;
+  return Math.round(minY + ((maxY - minY) / Math.max(1, count - 1)) * idx);
+}
 
 function renderPinRowIcon(pin: PinMapping): React.ReactNode {
   if (pin.pinLabel === 'Pin_LED_0' || pin.pinLabel === 'Pin_LED_1') {
@@ -96,8 +114,9 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
               aria-label="Tang Nano 9K active pin callouts"
             >
               {/* Left Pin Callouts */}
-              {leftPins.slice(0, 4).map((pin, idx) => {
-                const py = idx === 0 ? 60 : idx === 1 ? 73 : idx === 2 ? 124 : 142;
+              {leftPins.slice(0, 8).map((pin, idx) => {
+                const count = Math.min(8, leftPins.length);
+                const py = computePinCalloutY(idx, count);
                 const isActive = highlightedPinId === pin.id;
                 const color = pin.iconKind === 'led' ? '#F59E0B' : '#22C55E';
                 const shortTag = pin.pinLabel.includes('TX')
@@ -147,8 +166,9 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
               })}
 
               {/* Right Pin Callouts */}
-              {rightPins.slice(0, 4).map((pin, idx) => {
-                const py = idx === 0 ? 60 : idx === 1 ? 73 : idx === 2 ? 124 : 142;
+              {rightPins.slice(0, 8).map((pin, idx) => {
+                const count = Math.min(8, rightPins.length);
+                const py = computePinCalloutY(idx, count);
                 const isActive = highlightedPinId === pin.id;
                 const color = pin.iconKind === 'led' ? '#22C55E' : '#F59E0B';
                 const shortTag = pin.pinLabel.replace('Pin_', '').replace('_', '');
@@ -194,8 +214,8 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
           </div>
         </div>
 
-        {/* All 6 Active Pin Rows visible cleanly (no clipped row scrollbar) */}
-        <div className="divide-y divide-[#F1F3F5] border-t border-[#ECEEF2]">
+        {/* Active Pin Rows (all 6 default pins fit cleanly; scrolls when >6 pins) */}
+        <div className={`divide-y divide-[#F1F3F5] border-t border-[#ECEEF2] ${orderedPins.length > 6 ? 'max-h-[150px] overflow-y-auto' : ''}`}>
           {orderedPins.map((pin) => {
             const isHighlighted = highlightedPinId === pin.id;
             const isEditing = editingPinId === pin.id;
@@ -216,23 +236,23 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
                 </div>
 
                 {isEditing ? (
-                  <input
-                    type="text"
-                    defaultValue={pin.packagePin}
+                  <select
+                    value={pin.packagePin.replace(/[^0-9]/g, '') || '10'}
                     autoFocus
                     onClick={(e) => e.stopPropagation()}
-                    onBlur={(e) => {
+                    onBlur={() => setEditingPinId(null)}
+                    onChange={(e) => {
                       onUpdatePinPackage(pin.id, e.target.value);
                       setEditingPinId(null);
                     }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        onUpdatePinPackage(pin.id, (e.target as HTMLInputElement).value);
-                        setEditingPinId(null);
-                      }
-                    }}
-                    className="w-[44px] px-1 py-0.5 text-[10.5px] font-mono-tech border border-[#CE3B34] rounded-[2px] text-right"
-                  />
+                    className="w-[64px] h-[20px] px-0.5 text-[10px] font-mono-tech border border-[#CE3B34] rounded-[2px] bg-white text-slate-800 focus:outline-none"
+                  >
+                    {TANG_NANO_9K_ALL_PINS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        P{opt.value}
+                      </option>
+                    ))}
+                  </select>
                 ) : (
                   <button
                     type="button"
@@ -281,12 +301,14 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
                 </div>
 
                 <div className="space-y-1.5">
-                  {Object.entries(selectedBlock.properties).map(([key, val]) => (
-                    <div key={key} className="grid grid-cols-[98px_1fr] items-center gap-1.5">
-                      <label className="text-[11px] text-slate-600 truncate" title={key}>
-                        {key}
-                      </label>
-                      {typeof val === 'boolean' ? (
+                  {Object.entries(selectedBlock.properties).map(([key, val]) => {
+                    const schema = getPropertySelectSchema(selectedBlock.blockType, key);
+                    const isReadOnlyNA =
+                      typeof val === 'string' && /^N\/A\b/i.test(val.trim());
+
+                    let control: React.ReactNode;
+                    if (typeof val === 'boolean') {
+                      control = (
                         <button
                           type="button"
                           onClick={() => onUpdateBlockProperty(selectedBlock.id, key, !val)}
@@ -298,24 +320,75 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
                         >
                           {val ? 'true' : 'false'}
                         </button>
-                      ) : (
+                      );
+                    } else if (schema) {
+                      const currentStr = schema.normalize
+                        ? schema.normalize(val)
+                        : String(val);
+                      const hasOption = schema.options.some((opt) => opt.value === currentStr);
+                      const renderedOptions = hasOption
+                        ? schema.options
+                        : [{ value: currentStr, label: currentStr }, ...schema.options];
+                      control = (
+                        <select
+                          value={currentStr}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            const nextVal =
+                              schema.valueType === 'number' ? Number(raw) : raw;
+                            onUpdateBlockProperty(selectedBlock.id, key, nextVal);
+                          }}
+                          className="h-[24px] px-1.5 text-[11px] font-mono-tech bg-white border border-[#D8DCE3] rounded-[3px] text-slate-800 focus:outline-none focus:border-[#CE3B34] min-w-0"
+                        >
+                          {renderedOptions.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      );
+                    } else if (isReadOnlyNA) {
+                      control = (
+                        <div className="h-[24px] px-2 flex items-center text-[11px] font-mono-tech bg-slate-50 border border-[#E2E4E8] rounded-[3px] text-slate-500 truncate">
+                          {val}
+                        </div>
+                      );
+                    } else if (typeof val === 'number') {
+                      control = (
+                        <input
+                          type="number"
+                          value={val}
+                          onChange={(e) => {
+                            const n = Number(e.target.value);
+                            if (Number.isFinite(n)) {
+                              onUpdateBlockProperty(selectedBlock.id, key, n);
+                            }
+                          }}
+                          className="h-[24px] px-2 text-[11px] font-mono-tech bg-white border border-[#D8DCE3] rounded-[3px] text-slate-800 focus:outline-none focus:border-[#CE3B34]"
+                        />
+                      );
+                    } else {
+                      control = (
                         <input
                           type="text"
                           value={String(val)}
                           onChange={(e) =>
-                            onUpdateBlockProperty(
-                              selectedBlock.id,
-                              key,
-                              typeof val === 'number' && /^\d+$/.test(e.target.value)
-                                ? Number(e.target.value)
-                                : e.target.value,
-                            )
+                            onUpdateBlockProperty(selectedBlock.id, key, e.target.value)
                           }
                           className="h-[24px] px-2 text-[11px] font-mono-tech bg-white border border-[#D8DCE3] rounded-[3px] text-slate-800 focus:outline-none focus:border-[#CE3B34]"
                         />
-                      )}
-                    </div>
-                  ))}
+                      );
+                    }
+
+                    return (
+                      <div key={key} className="grid grid-cols-[98px_1fr] items-center gap-1.5">
+                        <label className="text-[11px] text-slate-600 truncate" title={key}>
+                          {key}
+                        </label>
+                        {control}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             ) : (

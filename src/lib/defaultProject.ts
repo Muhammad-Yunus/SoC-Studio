@@ -26,6 +26,58 @@ export const TARGET_BOARDS = [
   },
 ] as const;
 
+/** Real Sipeed Tang Nano 9K onboard active-low LED pins (10,11,13,14,15,16) + spare header GPIOs (26,27) */
+export const TANG_NANO_9K_LED_POOL: ReadonlyArray<{ pin: string; ioStandard: 'LVCMOS18' | 'LVCMOS33' }> = [
+  { pin: '10', ioStandard: 'LVCMOS18' },
+  { pin: '11', ioStandard: 'LVCMOS18' },
+  { pin: '13', ioStandard: 'LVCMOS18' },
+  { pin: '14', ioStandard: 'LVCMOS18' },
+  { pin: '15', ioStandard: 'LVCMOS18' },
+  { pin: '16', ioStandard: 'LVCMOS18' },
+  { pin: '26', ioStandard: 'LVCMOS33' },
+  { pin: '27', ioStandard: 'LVCMOS33' },
+];
+
+/** Real Sipeed Tang Nano 9K onboard button pins (S1=3, S2=4) + spare header GPIOs */
+export const TANG_NANO_9K_BTN_POOL: ReadonlyArray<{ pin: string; ioStandard: 'LVCMOS18' | 'LVCMOS33' }> = [
+  { pin: '3', ioStandard: 'LVCMOS18' },
+  { pin: '4', ioStandard: 'LVCMOS18' },
+  { pin: '28', ioStandard: 'LVCMOS33' },
+  { pin: '29', ioStandard: 'LVCMOS33' },
+  { pin: '30', ioStandard: 'LVCMOS33' },
+  { pin: '31', ioStandard: 'LVCMOS33' },
+];
+
+export function parseSizeBytes(raw: string | number | boolean | undefined, fallback: number): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.round(raw);
+  const str = String(raw ?? '').trim();
+  if (!str) return fallback;
+  if (/^0x[0-9a-fA-F]+$/.test(str)) {
+    const parsed = parseInt(str, 16);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+  }
+  const m = /^([0-9]+(?:\.[0-9]+)?)\s*(kb|k|mb|m|b|bytes?)?/i.exec(str);
+  if (!m) return fallback;
+  const num = parseFloat(m[1]);
+  const unit = (m[2] ?? 'b').toLowerCase();
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  if (unit.startsWith('m')) return Math.round(num * 1024 * 1024);
+  if (unit.startsWith('k')) return Math.round(num * 1024);
+  return Math.round(num);
+}
+
+export function formatBytesShort(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    const mb = bytes / (1024 * 1024);
+    return `${Number.isInteger(mb) ? mb : mb.toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    const kb = bytes / 1024;
+    return `${Number.isInteger(kb) ? kb : kb.toFixed(1)} KB`;
+  }
+  return `${bytes} B`;
+}
+
 export const BLOCK_LIBRARY_CATEGORIES: {
   id: 'core' | 'memory' | 'peripheral' | 'custom_csr' | 'io';
   label: string;
@@ -289,7 +341,7 @@ export const BLOCK_CATALOG: LibraryCatalogItem[] = [
       'Instance Name': 'LED_GPIO',
       'Base Address': '0xF0004000',
       'Width (Bits)': 3,
-      'Active Polarity': 'Active-Low (Tang LEDs)',
+      'Active Polarity': 'Active-Low',
     },
     defaultPorts: [
       { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
@@ -309,7 +361,7 @@ export const BLOCK_CATALOG: LibraryCatalogItem[] = [
       'Instance Name': 'BTN_GPIO',
       'Base Address': '0xF0004800',
       'Width (Bits)': 2,
-      'Pull Mode': 'Pull-Up',
+      'Pull Mode': 'UP',
     },
     defaultPorts: [
       { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
@@ -798,7 +850,7 @@ export function createDefaultPresetCanvas(projectId: number, variant: 'picorv32'
       blockId: 'blk_pwm',
       signalName: 'pwm_out',
       pinLabel: 'Pin_PWM_0',
-      gpioName: 'GPIO10',
+      gpioName: 'GPIO25',
       packagePin: 'P25',
       ioStandard: 'LVCMOS33',
       direction: 'out',
