@@ -69,7 +69,7 @@ export const BLOCK_CATALOG: LibraryCatalogItem[] = [
     headerColor: 'blue',
     label: 'VexRiscv CPU',
     defaultInstancePrefix: 'cpu_vexriscv',
-    description: 'Pipelined 32-bit RISC-V CPU with optional MMU for Linux / Yocto.',
+    description: 'Pipelined 32-bit RISC-V CPU core configurable for LiteX SoCs.',
     subtitle: 'cpu_type="vexriscv"',
     badgeText: '32-bit RISC-V',
     defaultWidth: 168,
@@ -366,7 +366,7 @@ export const BLOCK_CATALOG: LibraryCatalogItem[] = [
     headerColor: 'yellow',
     label: 'CSRStorage',
     defaultInstancePrefix: 'csr_ctrl',
-    description: 'Writable 32-bit control register exposed to PicoRV32 & Yocto.',
+    description: 'Writable 32-bit control register exposed to PicoRV32 CSR bus.',
     defaultWidth: 176,
     defaultHeight: 116,
     defaultProperties: {

@@ -3,8 +3,7 @@
   <h1>SoC Studio</h1>
   <p>
     Visual SoC block editor and code generator for <strong>LiteX + PicoRV32 / VexRiscv</strong> FPGA systems
-    and <strong>Yocto Project</strong> RISC-V BSP configurations targeting the
-    <strong>Sipeed Tang Nano 9K (Gowin GW1NR-9C)</strong>.
+    targeting the <strong>Sipeed Tang Nano 9K (Gowin GW1NR-9C)</strong>.
   </p>
 
   <p>
@@ -12,7 +11,6 @@
     <img src="https://img.shields.io/badge/FPGA-Gowin_GW1NR--9C-1E3A5F?style=flat-square" alt="FPGA Gowin GW1NR-9C" />
     <img src="https://img.shields.io/badge/SoC-LiteX_Wishbone-2563EB?style=flat-square" alt="SoC LiteX" />
     <img src="https://img.shields.io/badge/CPU-PicoRV32_%7C_VexRiscv-059669?style=flat-square" alt="RISC-V CPU" />
-    <img src="https://img.shields.io/badge/BSP-Yocto_Scarthgap-7C3AED?style=flat-square" alt="Yocto Project" />
     <img src="https://img.shields.io/badge/Frontend-React_19_%7C_Fluent_UI-0078D4?style=flat-square" alt="React 19 Fluent UI" />
     <img src="https://img.shields.io/badge/Database-SQLite-0F172A?style=flat-square" alt="SQLite" />
   </p>
@@ -37,8 +35,7 @@
   - `target_tang_nano_9k.py` (`SoCCore` + `GW1NPLL` + peripherals)
   - `tang_nano_9k.cst` (Gowin physical pin constraints)
   - `generated/csr.h` & `generated/csr.json`
-  - `meta-tangnano9k/` Yocto Project meta-layer (`layer.conf`, `tangnano9k-picorv32.conf`, `litex-firmware_1.0.bb`)
-- **Real Toolchain Integration & Diagnostics:** Checks and runs `litex`, `yosys`, `nextpnr-himbaechel`/`nextpnr-gowin`, `openFPGALoader`, RISC-V GCC, and Yocto `bitbake` directly with strict argument-array execution (`execFile` / `Command::new`) and zero simulated fallbacks.
+- **Real Toolchain Integration & Diagnostics:** Checks and runs `litex`, `yosys`, `nextpnr-himbaechel`/`nextpnr-gowin`, `openFPGALoader`, and RISC-V GCC directly with strict argument-array execution (`execFile` / `Command::new`) and zero simulated fallbacks.
 - **Persistent SQLite Storage:** Stores projects, schematic blocks, nets, pin mappings, build jobs, and logs in SQLite (WAL mode + `PRAGMA foreign_keys = ON`).
 
 ## Project Structure
@@ -46,10 +43,10 @@
 ```text
 ├── src/                         # React 19 + TypeScript + Fluent UI + Tailwind CSS v4 frontend
 ├── server.ts                    # Express + Vite server with node:sqlite persistence & toolchain API
-├── server/                      # SQLite schema helpers & LiteX/Yocto code generator
+├── server/                      # SQLite schema helpers & LiteX code generator
 ├── backend/                     # Rust (Axum + Diesel + SQLite) backend implementation
 ├── scripts/
-│   ├── install_full_stack_colab.sh  # Full-stack installer (LiteX, OSS CAD Suite, RISC-V GCC, Yocto)
+│   ├── install_full_stack_colab.sh  # Full-stack installer (LiteX, OSS CAD Suite, RISC-V GCC)
 │   ├── install_deps_ubuntu.sh       # Ubuntu / Debian / WSL2 setup script
 │   └── check_deps.sh                # Post-install dependency & LiteX verification script
 ├── docs/soc_studio_screenshot.jpg   # Application screenshot
@@ -77,4 +74,4 @@ chmod +x scripts/install_full_stack_colab.sh scripts/check_deps.sh
 
 ### Google Colab Hosting
 
-Open `SoC_Studio_Colab_Runtime.ipynb` in Google Colab, run each cell sequentially to install Node.js 22, LiteX, OSS CAD Suite, RISC-V GCC, and Yocto Poky/BitBake, verify the installation, build the frontend, and expose the server via ngrok.
+Open `SoC_Studio_Colab_Runtime.ipynb` in Google Colab, run each cell sequentially to install Node.js 22, LiteX, OSS CAD Suite, and RISC-V GCC, verify the installation, build the frontend, and expose the server via ngrok.

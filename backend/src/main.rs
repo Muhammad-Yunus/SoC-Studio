@@ -257,7 +257,6 @@ async fn check_deps_handler() -> Json<Vec<DepStatus>> {
         ("nextpnr-gowin", "nextpnr-gowin", "nextpnr-gowin", vec!["--version"]),
         ("openfpgaloader", "openFPGALoader", "openFPGALoader", vec!["--Version"]),
         ("riscv-gcc", "RISC-V GCC", "riscv64-unknown-elf-gcc", vec!["--version"]),
-        ("bitbake", "Yocto BitBake", "bitbake", vec!["--version"]),
     ];
 
     let results = checks

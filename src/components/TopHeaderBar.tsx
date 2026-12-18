@@ -5,7 +5,6 @@ import {
   Cpu,
   FileCode2,
   Hammer,
-  Layers,
   Pencil,
   Plus,
   Save,
@@ -28,7 +27,7 @@ interface TopHeaderBarProps {
   onOpenNewProject: () => void;
   onSelectBoard: (boardId: string) => void;
   onTabChange: (tab: 'design' | 'code') => void;
-  onBuildAction: (mode: 'build_soc' | 'flash_jtag' | 'generate_script' | 'yocto_bsp') => void;
+  onBuildAction: (mode: 'build_soc' | 'flash_jtag' | 'generate_script') => void;
   onSave: () => void;
   onOpenSettings: () => void;
 }
@@ -284,18 +283,6 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
               >
                 <FileCode2 className="w-3.5 h-3.5 text-slate-600" />
                 <span>Generate Python Script</span>
-              </button>
-              <div className="my-1 border-t border-slate-100" />
-              <button
-                type="button"
-                onClick={() => {
-                  setBuildMenuOpen(false);
-                  onBuildAction('yocto_bsp');
-                }}
-                className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
-              >
-                <Layers className="w-3.5 h-3.5 text-slate-600" />
-                <span>Build Yocto BSP</span>
               </button>
             </div>
           )}

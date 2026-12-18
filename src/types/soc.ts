@@ -98,7 +98,7 @@ export interface ProjectCanvasPayload {
 
 export interface GeneratedFile {
   path: string;
-  language: 'python' | 'c' | 'json' | 'bitbake' | 'conf' | 'cst';
+  language: 'python' | 'c' | 'json' | 'cst';
   content: string;
   description: string;
 }
@@ -106,7 +106,7 @@ export interface GeneratedFile {
 export interface DepCheckItem {
   id: string;
   name: string;
-  category: 'LiteX & Boards' | 'Gowin FPGA Toolchain' | 'RISC-V Toolchain' | 'Yocto Build Essentials';
+  category: 'LiteX & Boards' | 'Gowin FPGA Toolchain' | 'RISC-V Toolchain' | 'Build Essentials';
   command: string;
   available: boolean;
   version: string | null;
@@ -129,7 +129,7 @@ export interface BuildLogEntry {
 
 export interface BuildResult {
   jobId: number;
-  mode: 'build_soc' | 'flash_jtag' | 'generate_script' | 'yocto_bsp';
+  mode: 'build_soc' | 'flash_jtag' | 'generate_script';
   simulated: boolean;
   status: 'succeeded' | 'failed';
   logs: BuildLogEntry[];

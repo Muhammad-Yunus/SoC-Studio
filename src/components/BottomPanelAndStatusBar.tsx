@@ -359,11 +359,11 @@ export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = (
               </div>
             </div>
             <div>
-              <div className="font-semibold text-slate-800 mb-1">Yocto RISC-V Meta-Layer</div>
+              <div className="font-semibold text-slate-800 mb-1">Bare-Metal Firmware &amp; Flash</div>
               <div className="font-mono-tech text-[11.5px] space-y-0.5 text-slate-600">
-                <div>meta-tangnano9k/conf/layer.conf</div>
-                <div>conf/machine/tangnano9k-picorv32.conf</div>
-                <div>recipes-bsp/litex-firmware_1.0.bb</div>
+                <div>LiteX BIOS / C Firmware (RV32IMC)</div>
+                <div>Toolchain: Yosys + nextpnr-himbaechel</div>
+                <div>Programmer: openFPGALoader (JTAG)</div>
               </div>
             </div>
           </div>

@@ -176,7 +176,7 @@ export default function App() {
       if (res.ok) {
         const data = (await res.json()) as { files: GeneratedFile[] };
         setGeneratedFiles(data.files);
-        setStatusMessage(`Generated ${data.files.length} LiteX & Yocto artifacts`);
+        setStatusMessage(`Generated ${data.files.length} LiteX artifacts`);
       }
     } finally {
       setIsGenerating(false);
@@ -191,7 +191,7 @@ export default function App() {
   };
 
   const handleBuildAction = async (
-    mode: 'build_soc' | 'flash_jtag' | 'generate_script' | 'yocto_bsp',
+    mode: 'build_soc' | 'flash_jtag' | 'generate_script',
   ) => {
     setIsBuilding(true);
     setBottomTab('terminal');
@@ -199,9 +199,7 @@ export default function App() {
       mode === 'flash_jtag'
         ? 'Flashing bitstream via openFPGALoader...'
         : mode === 'generate_script'
-        ? 'Generating LiteX Python & Yocto scripts...'
-        : mode === 'yocto_bsp'
-        ? 'Building Yocto meta-tangnano9k BSP...'
+        ? 'Generating LiteX Python & constraint scripts...'
         : 'Building LiteX SoC bitstream...',
     );
 

@@ -98,14 +98,13 @@ check_bin "openFPGALoader JTAG" "--Version" "openFPGALoader"
 # 4. RISC-V Bare-Metal GCC
 check_bin "RISC-V GCC Compiler" "--version" "riscv-none-elf-gcc" "riscv64-unknown-elf-gcc" "riscv32-unknown-elf-gcc"
 
-# 5. Yocto Build Essentials & BitBake
+# 5. Build Essentials
 check_bin "Git" "--version" "git"
 check_bin "GCC Host Compiler" "--version" "gcc"
 check_bin "Chrpath" "--version" "chrpath"
 check_bin "Diffstat" "-V" "diffstat"
 check_bin "Zstd" "--version" "zstd"
 check_bin "LZ4" "--version" "lz4"
-check_bin "Yocto BitBake" "--version" "bitbake"
 
 echo "-----------------------------------------------------------------------------------------"
 echo "Verification Summary: PASSED=${PASS}, FAILED=${FAIL}"

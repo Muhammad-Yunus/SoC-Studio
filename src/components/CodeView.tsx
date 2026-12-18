@@ -81,30 +81,6 @@ const CONF_KEYWORDS = new Set([
   'IO_TYPE',
   'PULL_MODE',
   'DRIVE',
-  'SUMMARY',
-  'LICENSE',
-  'LIC_FILES_CHKSUM',
-  'COMPATIBLE_MACHINE',
-  'SRC_URI',
-  'BBPATH',
-  'BBFILES',
-  'BBFILE_COLLECTIONS',
-  'BBFILE_PATTERN_meta-tangnano9k',
-  'BBFILE_PRIORITY_meta-tangnano9k',
-  'LAYERDEPENDS_meta-tangnano9k',
-  'LAYERSERIES_COMPAT_meta-tangnano9k',
-  'DEFAULTTUNE',
-  'TUNE_FEATURES',
-  'TARGET_ARCH',
-  'MACHINE_FEATURES',
-  'SERIAL_CONSOLES',
-  'PREFERRED_PROVIDER_virtual',
-  'IMAGE_FSTYPES',
-  'LITEX_CPU_TYPE',
-  'LITEX_SYS_CLK_HZ',
-  'require',
-  'do_compile',
-  'do_install',
 ]);
 
 function highlightLine(line: string, language: string): React.ReactNode[] {
@@ -128,7 +104,7 @@ function highlightLine(line: string, language: string): React.ReactNode[] {
     const ch = line[i];
 
     // Comments
-    if ((language === 'python' || language === 'conf' || language === 'bitbake') && ch === '#') {
+    if (language === 'python' && ch === '#') {
       push(line.slice(i), 'text-slate-400 italic');
       break;
     }
@@ -178,16 +154,6 @@ function highlightLine(line: string, language: string): React.ReactNode[] {
       continue;
     }
 
-    // Variable expansions ${...}
-    if ((language === 'conf' || language === 'bitbake') && ch === '$' && line[i + 1] === '{') {
-      const end = line.indexOf('}', i + 2);
-      if (end !== -1) {
-        push(line.slice(i, end + 1), 'text-[#7C3AED]');
-        i = end + 1;
-        continue;
-      }
-    }
-
     // Numbers & hex literals
     if (/[0-9]/.test(ch) && (i === 0 || !/[a-zA-Z_]/.test(line[i - 1]))) {
       const match = /^(?:0x[0-9a-fA-F_]+|[0-9][0-9_.]*(?:e[+-]?[0-9]+)?(?:UL|U|L)?)/.exec(
@@ -233,7 +199,7 @@ function highlightLine(line: string, language: string): React.ReactNode[] {
           } else {
             push(word, 'text-slate-800');
           }
-        } else if (language === 'cst' || language === 'conf' || language === 'bitbake') {
+        } else if (language === 'cst') {
           if (CONF_KEYWORDS.has(word)) {
             push(word, 'text-[#1D4ED8] font-medium');
           } else if (/^(LVCMOS18|LVCMOS33|UP|NONE|DOWN)$/.test(word)) {
@@ -416,7 +382,7 @@ export const CodeView: React.FC<CodeViewProps> = ({
           </>
         ) : (
           <div className="flex-1 flex items-center justify-center text-slate-400 text-sm">
-            No generated files yet. Click Regenerate to build LiteX &amp; Yocto artifacts.
+            No generated files yet. Click Regenerate to build LiteX artifacts.
           </div>
         )}
       </div>

@@ -46,9 +46,7 @@ function buildToolchainEnv(): NodeJS.ProcessEnv {
     path.join(home, '.ecs-toolchain', 'venv', 'bin'),
     path.join(home, '.ecs-toolchain', 'oss-cad-suite', 'bin'),
     path.join(home, '.ecs-toolchain', 'riscv-gcc', 'bin'),
-    path.join(home, '.ecs-toolchain', 'poky', 'bitbake', 'bin'),
     path.join(home, 'oss-cad-suite', 'bin'),
-    path.join(home, 'yocto-tangnano9k', 'poky', 'bitbake', 'bin'),
     '/opt/ecs-toolchain/venv/bin',
     '/opt/ecs-toolchain/oss-cad-suite/bin',
     '/opt/ecs-toolchain/riscv-gcc/bin',
@@ -174,18 +172,10 @@ async function runDependencyChecks(): Promise<DepCheckReport> {
     {
       id: 'git',
       name: 'Git',
-      category: 'Yocto Build Essentials',
+      category: 'Build Essentials',
       cmds: ['git'],
       args: ['--version'],
-      requiredFor: 'Poky & meta-riscv layer cloning',
-    },
-    {
-      id: 'bitbake',
-      name: 'Yocto Project / BitBake (poky)',
-      category: 'Yocto Build Essentials',
-      cmds: ['bitbake'],
-      args: ['--version'],
-      requiredFor: 'meta-tangnano9k RISC-V BSP & rootfs assembly',
+      requiredFor: 'Repository cloning and LiteX setup',
     },
   ];
 
@@ -370,7 +360,7 @@ async function startServer() {
     });
   });
 
-  // 5. Generate LiteX Python + Gowin CST + CSR + Yocto meta-layer artifacts
+  // 5. Generate LiteX Python + Gowin CST + CSR artifacts
   app.post('/api/projects/:id/generate', (req, res) => {
     try {
       const id = Number(req.params.id);
@@ -392,7 +382,7 @@ async function startServer() {
     }
   });
 
-  // 6. Real Build SoC / Flash via JTAG / Generate Script / Yocto BSP (Zero simulated/dummy fallbacks)
+  // 6. Real Build SoC / Flash via JTAG / Generate Script (Zero simulated/dummy fallbacks)
   app.post('/api/projects/:id/build', async (req, res) => {
     try {
       const id = Number(req.params.id);
@@ -405,7 +395,6 @@ async function startServer() {
       const mode =
         modeRaw === 'flash_jtag' ||
         modeRaw === 'generate_script' ||
-        modeRaw === 'yocto_bsp' ||
         modeRaw === 'build_soc'
           ? modeRaw
           : 'build_soc';
@@ -443,7 +432,7 @@ async function startServer() {
       pushLog('info', `[Workspace] Wrote ${files.length} artifacts to .workspace/${canvas.project.slug}/`);
 
       if (mode === 'generate_script') {
-        pushLog('success', 'LiteX target_tang_nano_9k.py, tang_nano_9k.cst, csr.h/json, and Yocto meta-tangnano9k/ generated on disk.');
+        pushLog('success', 'LiteX target_tang_nano_9k.py, tang_nano_9k.cst, and generated/csr.{h,json} written to disk.');
         const jobId = recordBuildJob(id, mode, 'succeeded', false, logs);
         res.json({ jobId, mode, simulated: false, status: 'succeeded', logs, generatedFiles: files });
         return;
@@ -552,40 +541,6 @@ async function startServer() {
         }
       }
 
-      // mode === 'yocto_bsp'
-      if (!depMap['bitbake']?.available) {
-        pushLog('stderr', '[TOOLCHAIN MISSING] Yocto BitBake not found in PATH.');
-        pushLog('warn', 'Source poky/oe-init-build-env or run scripts/install_full_stack_colab.sh.');
-        const jobId = recordBuildJob(id, mode, 'failed', false, logs);
-        res.status(422).json({
-          jobId,
-          mode,
-          simulated: false,
-          status: 'failed',
-          missingDependencies: ['bitbake'],
-          logs,
-          generatedFiles: files,
-        });
-        return;
-      }
-
-      try {
-        const bitbakeBin = resolveExecutable(['bitbake']);
-        pushLog('info', `$ ${bitbakeBin} --version (verified Yocto BitBake runtime for meta-tangnano9k)`);
-        const { stdout } = await execFileAsync(bitbakeBin, ['--version'], {
-          cwd: projectDir,
-          env,
-          timeout: 15_000,
-        });
-        stdout.split('\n').forEach((l) => l && pushLog('stdout', l));
-        pushLog('success', 'Yocto meta-tangnano9k layer prepared and verified against BitBake.');
-        const jobId = recordBuildJob(id, mode, 'succeeded', false, logs);
-        res.json({ jobId, mode, simulated: false, status: 'succeeded', logs, generatedFiles: files });
-      } catch (err) {
-        pushLog('stderr', `BitBake execution error: ${(err as Error).message}`);
-        const jobId = recordBuildJob(id, mode, 'failed', false, logs);
-        res.status(500).json({ jobId, mode, simulated: false, status: 'failed', logs, generatedFiles: files });
-      }
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }

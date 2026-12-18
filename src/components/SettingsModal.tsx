@@ -7,7 +7,7 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
-const UBUNTU_INSTALL_SCRIPT = `# Full-stack Colab / Ubuntu / Debian / WSL2 installation (LiteX, OSS CAD Suite, RISC-V GCC, Yocto)
+const UBUNTU_INSTALL_SCRIPT = `# Full-stack Colab / Ubuntu / Debian / WSL2 installation (LiteX, OSS CAD Suite, RISC-V GCC)
 chmod +x scripts/install_full_stack_colab.sh scripts/check_deps.sh
 ./scripts/install_full_stack_colab.sh
 
@@ -71,7 +71,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
           <div className="flex items-center justify-between">
             <div className="text-[12.5px] text-slate-600">
-              Checks local availability of LiteX, Gowin OSS FPGA synthesis tools, RISC-V GCC, and Yocto BitBake.
+              Checks local availability of LiteX, Gowin OSS FPGA synthesis tools, and RISC-V Bare-Metal GCC.
             </div>
             <button
               type="button"

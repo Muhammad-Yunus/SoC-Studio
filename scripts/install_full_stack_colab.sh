@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # SoC Studio — Full-Stack Dependency Installer for Google Colab / Ubuntu / Debian
 # Installs:
-#   1. Ubuntu Yocto & build essentials (apt)
+#   1. Ubuntu build essentials (apt)
 #   2. Python venv ($HOME/.ecs-toolchain/venv) with LiteX, Migen, litex-boards, PicoRV32/VexRiscv, Apicula
 #   3. YosysHQ OSS CAD Suite (yosys, nextpnr-himbaechel, gowin_pack, openFPGALoader)
 #   4. xPack RISC-V Embedded GCC (riscv-none-elf-gcc)
-#   5. Yocto Poky (scarthgap) + meta-riscv
-#   6. Runs comprehensive after-process verification (scripts/check_deps.sh --strict)
+#   5. Runs comprehensive after-process verification (scripts/check_deps.sh --strict)
 
 set -Eeuo pipefail
 
@@ -28,7 +27,7 @@ trap 'on_error $LINENO' ERR
 
 exec > >(tee -a "${LOG_FILE}") 2>&1
 
-echo "=== [1/6] Installing Ubuntu / Debian Yocto & Build Prerequisites ==="
+echo "=== [1/5] Installing Ubuntu / Debian Build Prerequisites ==="
 SUDO=""
 if command -v sudo >/dev/null 2>&1 && [[ "$(id -u)" -ne 0 ]]; then
   SUDO="sudo"
@@ -42,7 +41,7 @@ DEBIAN_FRONTEND=noninteractive ${SUDO} apt-get install -y -qq \
   libegl1 pylint xterm python3-subunit mesa-common-dev \
   zstd liblz4-tool lz4 file locales
 
-echo "=== [2/6] Setting up Isolated Python Virtualenv & LiteX Stack ==="
+echo "=== [2/5] Setting up Isolated Python Virtualenv & LiteX Stack ==="
 VENV_DIR="${TOOLCHAIN_ROOT}/venv"
 if [[ ! -x "${VENV_DIR}/bin/python3" ]]; then
   python3 -m venv --without-pip "${VENV_DIR}"
@@ -60,7 +59,7 @@ fi
   pythondata-software-compiler_rt pythondata-software-picolibc \
   apycula pyngrok
 
-echo "=== [3/6] Installing YosysHQ OSS CAD Suite (Yosys, nextpnr-himbaechel, openFPGALoader) ==="
+echo "=== [3/5] Installing YosysHQ OSS CAD Suite (Yosys, nextpnr-himbaechel, openFPGALoader) ==="
 OSS_DIR="${TOOLCHAIN_ROOT}/oss-cad-suite"
 if [[ ! -x "${OSS_DIR}/bin/yosys" ]]; then
   OSS_URL=$(curl -fsSL --retry 3 https://api.github.com/repos/YosysHQ/oss-cad-suite-build/releases/latest \
@@ -71,7 +70,7 @@ if [[ ! -x "${OSS_DIR}/bin/yosys" ]]; then
   rm -f /tmp/oss-cad-suite.tgz
 fi
 
-echo "=== [4/6] Installing xPack GNU RISC-V Embedded GCC (riscv-none-elf-gcc) ==="
+echo "=== [4/5] Installing xPack GNU RISC-V Embedded GCC (riscv-none-elf-gcc) ==="
 RISCV_DIR="${TOOLCHAIN_ROOT}/riscv-gcc"
 if [[ ! -x "${RISCV_DIR}/bin/riscv-none-elf-gcc" ]]; then
   RISCV_URL=$(curl -fsSL --retry 3 https://api.github.com/repos/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/latest \
@@ -83,26 +82,17 @@ if [[ ! -x "${RISCV_DIR}/bin/riscv-none-elf-gcc" ]]; then
   rm -f /tmp/xpack-riscv-gcc.tar.gz
 fi
 
-echo "=== [5/6] Cloning Yocto Project Poky & meta-riscv (scarthgap) ==="
-POKY_DIR="${TOOLCHAIN_ROOT}/poky"
-if [[ ! -d "${POKY_DIR}/.git" ]]; then
-  git clone --depth 1 -b scarthgap https://git.yoctoproject.org/poky "${POKY_DIR}"
-fi
-if [[ ! -d "${TOOLCHAIN_ROOT}/meta-riscv/.git" ]]; then
-  git clone --depth 1 -b scarthgap https://github.com/riscv/meta-riscv.git "${TOOLCHAIN_ROOT}/meta-riscv"
-fi
-
-echo "=== [6/6] Writing Environment Profile & Running Strict After-Process Check ==="
+echo "=== [5/5] Writing Environment Profile & Running Strict After-Process Check ==="
 cat > "${TOOLCHAIN_ROOT}/env.sh" <<EOF
 export ECS_TOOLCHAIN_ROOT="${TOOLCHAIN_ROOT}"
 export LITEX_PYTHON="${VENV_DIR}/bin/python3"
 export LITEX_VENV_BIN="${VENV_DIR}/bin"
-export PATH="${VENV_DIR}/bin:${OSS_DIR}/bin:${RISCV_DIR}/bin:${POKY_DIR}/bitbake/bin:\${PATH}"
+export PATH="${VENV_DIR}/bin:${OSS_DIR}/bin:${RISCV_DIR}/bin:\${PATH}"
 EOF
 
 chmod +x "${SCRIPT_DIR}/check_deps.sh"
 "${SCRIPT_DIR}/check_deps.sh" --strict
 
 echo ""
-echo "[OK] Full-stack LiteX + Gowin OSS FPGA + RISC-V GCC + Yocto BitBake installed & verified!"
+echo "[OK] Full-stack LiteX + Gowin OSS FPGA + RISC-V GCC installed & verified!"
 echo "     Source environment anytime with: source ${TOOLCHAIN_ROOT}/env.sh"
