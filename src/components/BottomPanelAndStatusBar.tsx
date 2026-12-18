@@ -37,6 +37,7 @@ interface BottomPanelAndStatusBarProps {
   pinMappings: PinMapping[];
   statusMessage: string;
   targetShortLabel: string;
+  isBuilding?: boolean;
   onClearLogs: () => void;
   onRunTerminalCommand: (cmd: string) => void;
 }
@@ -50,6 +51,7 @@ export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = (
   pinMappings,
   statusMessage,
   targetShortLabel,
+  isBuilding = false,
   onClearLogs,
   onRunTerminalCommand,
 }) => {
@@ -68,12 +70,34 @@ export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = (
   const [isResizing, setIsResizing] = useState(false);
   const dragStateRef = useRef<{ startY: number; startHeight: number } | null>(null);
   const lastExpandedHeightRef = useRef<number>(260);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef<boolean>(true);
 
   const termEndRef = useRef<HTMLDivElement>(null);
 
+  const handleLogScroll = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottomRef.current = distanceFromBottom < 80;
+  };
+
   useEffect(() => {
-    termEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (activeTab !== 'terminal') return;
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    if (stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
   }, [logs, activeTab]);
+
+  useEffect(() => {
+    if (isBuilding && activeTab === 'terminal') {
+      stickToBottomRef.current = true;
+      const el = scrollContainerRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    }
+  }, [isBuilding, activeTab]);
 
   useEffect(() => {
     try {
@@ -305,6 +329,8 @@ export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = (
 
       {/* Panel Body */}
       <div
+        ref={scrollContainerRef}
+        onScroll={handleLogScroll}
         style={{ height: `${panelHeight}px` }}
         className="overflow-y-auto px-3 py-1.5 bg-white select-text"
       >
@@ -453,8 +479,9 @@ export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = (
             {res.sramBytes.toLocaleString()} B ({res.sramPct}%)
           </span>
           <span className="text-slate-300">|</span>
-          <span style={{ fontFamily: 'var(--font-sans)' }} className="text-slate-700">
-            {statusMessage}
+          <span style={{ fontFamily: 'var(--font-sans)' }} className="text-slate-700 flex items-center gap-1.5 truncate">
+            {isBuilding && <RefreshCw className="w-3 h-3 animate-spin text-[#CE3B34] shrink-0" />}
+            <span className="truncate">{statusMessage}</span>
           </span>
         </div>
         <div className="flex items-center gap-2.5 shrink-0">

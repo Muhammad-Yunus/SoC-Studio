@@ -205,18 +205,101 @@ export default function App() {
         ? 'Flashing bitstream via openFPGALoader...'
         : mode === 'generate_script'
         ? 'Generating LiteX Python & constraint scripts...'
-        : 'Building LiteX SoC bitstream...',
+        : 'Starting LiteX SoC build...',
     );
+
+    const MAX_UI_LOGS = 1500;
+    const appendEntries = (entries: BuildLogEntry[]) => {
+      if (entries.length === 0) return;
+      setLogs((prev) => {
+        const merged = [...prev, ...entries];
+        return merged.length > MAX_UI_LOGS ? merged.slice(merged.length - MAX_UI_LOGS) : merged;
+      });
+    };
 
     try {
       await handleSaveCanvas(true);
       const res = await fetch(`/api/projects/${activeProject.id}/build`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode }),
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/x-ndjson',
+        },
+        body: JSON.stringify({ mode, stream: true }),
       });
+
+      const contentType = res.headers.get('content-type') ?? '';
+      if (contentType.includes('application/x-ndjson') && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let finalStatus: 'succeeded' | 'failed' = 'failed';
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+
+          const batchLogs: BuildLogEntry[] = [];
+          for (const rawLine of lines) {
+            const trimmed = rawLine.trim();
+            if (!trimmed) continue;
+            try {
+              const evt = JSON.parse(trimmed) as {
+                type: 'log' | 'phase' | 'files' | 'done';
+                entry?: BuildLogEntry;
+                label?: string;
+                generatedFiles?: GeneratedFile[];
+                status?: 'succeeded' | 'failed';
+              };
+              if (evt.type === 'log' && evt.entry) {
+                batchLogs.push(evt.entry);
+              } else if (evt.type === 'phase' && evt.label) {
+                setStatusMessage(evt.label);
+              } else if (evt.type === 'files' && evt.generatedFiles) {
+                setGeneratedFiles(evt.generatedFiles);
+              } else if (evt.type === 'done') {
+                if (evt.generatedFiles) setGeneratedFiles(evt.generatedFiles);
+                finalStatus = evt.status ?? 'failed';
+              }
+            } catch {
+              // ignore malformed partial line
+            }
+          }
+          if (batchLogs.length > 0) appendEntries(batchLogs);
+        }
+
+        const leftover = buffer.trim();
+        if (leftover) {
+          try {
+            const evt = JSON.parse(leftover) as {
+              type: 'log' | 'phase' | 'files' | 'done';
+              entry?: BuildLogEntry;
+              generatedFiles?: GeneratedFile[];
+              status?: 'succeeded' | 'failed';
+            };
+            if (evt.type === 'log' && evt.entry) appendEntries([evt.entry]);
+            if (evt.type === 'done') {
+              if (evt.generatedFiles) setGeneratedFiles(evt.generatedFiles);
+              finalStatus = evt.status ?? finalStatus;
+            }
+          } catch {
+            // ignore trailing fragment
+          }
+        }
+
+        if (finalStatus === 'succeeded') {
+          setStatusMessage('Build succeeded — Ready');
+        } else {
+          setStatusMessage('Toolchain missing or build failed — see Terminal');
+        }
+        return;
+      }
+
       const data = (await res.json()) as BuildResult;
-      setLogs((prev) => [...prev, ...data.logs]);
+      if (data.logs) appendEntries(data.logs);
       if (data.generatedFiles) {
         setGeneratedFiles(data.generatedFiles);
       }
@@ -225,6 +308,9 @@ export default function App() {
       } else {
         setStatusMessage('Toolchain missing or build failed — see Terminal');
       }
+    } catch (err) {
+      appendLog('stderr', `Build stream error: ${(err as Error).message}`);
+      setStatusMessage('Build stream interrupted — see Terminal');
     } finally {
       setIsBuilding(false);
     }
@@ -705,6 +791,7 @@ export default function App() {
               pinMappings={pinMappings}
               statusMessage={statusMessage}
               targetShortLabel={currentBoard.shortLabel}
+              isBuilding={isBuilding}
               onClearLogs={() => setLogs([])}
               onRunTerminalCommand={handleTerminalCommand}
             />

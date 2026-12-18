@@ -1,5 +1,5 @@
 import express from 'express';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,6 +25,7 @@ import type {
   BuildLogEntry,
   DepCheckItem,
   DepCheckReport,
+  GeneratedFile,
   PinMapping,
   SchematicBlock,
   SchematicNet,
@@ -399,6 +400,181 @@ async function startServer() {
           ? modeRaw
           : 'build_soc';
 
+      const wantsStream =
+        Boolean(req.body?.stream) ||
+        String(req.headers.accept ?? '').includes('application/x-ndjson');
+
+      const now = () => new Date().toLocaleTimeString('en-US', { hour12: false });
+      const logs: BuildLogEntry[] = [];
+      let logSeq = 0;
+
+      if (wantsStream) {
+        res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.flushHeaders();
+      }
+
+      let clientClosed = false;
+      let activeChild: ReturnType<typeof spawn> | null = null;
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          clientClosed = true;
+          if (activeChild && !activeChild.killed) {
+            try {
+              activeChild.kill('SIGTERM');
+            } catch {
+              // ignore kill errors
+            }
+          }
+        }
+      });
+
+      const writeEvent = (payload: Record<string, unknown>) => {
+        if (!wantsStream || clientClosed || res.writableEnded) return;
+        res.write(`${JSON.stringify(payload)}\n`);
+      };
+
+      const pushLog = (stream: BuildLogEntry['stream'], message: string) => {
+        const entry: BuildLogEntry = {
+          id: `${Date.now()}_${logSeq++}`,
+          timestamp: now(),
+          stream,
+          message,
+        };
+        if (logs.length < 2000) {
+          logs.push(entry);
+        } else {
+          logs.shift();
+          logs.push(entry);
+        }
+        writeEvent({ type: 'log', entry });
+      };
+
+      const pushPhase = (label: string) => {
+        writeEvent({ type: 'phase', label });
+      };
+
+      const finish = (
+        statusCode: number,
+        payload: {
+          jobId: number;
+          mode: typeof mode;
+          simulated: false;
+          status: 'succeeded' | 'failed';
+          missingDependencies?: string[];
+          generatedFiles: GeneratedFile[];
+        },
+      ) => {
+        if (wantsStream) {
+          writeEvent({ type: 'done', ...payload });
+          if (!res.writableEnded) res.end();
+        } else {
+          res.status(statusCode).json({ ...payload, logs });
+        }
+      };
+
+      let lastPhase = '';
+      const detectBuildPhase = (line: string) => {
+        let next = '';
+        if (/software\/libc\b|picolibc/i.test(line)) {
+          next = 'Compiling picolibc runtime...';
+        } else if (/libcompiler_rt|libbase|libfatfs|liblitespi/i.test(line)) {
+          next = 'Compiling LiteX support libraries...';
+        } else if (/software\/bios\b|bios\.elf|bios\.bin/i.test(line)) {
+          next = 'Building LiteX BIOS firmware...';
+        } else if (/Creating SoC\.\.\.|Finalized SoC:|Initializing ROM/i.test(line)) {
+          next = 'Elaborating LiteX SoC & Wishbone bus...';
+        } else if (/\byosys\b|Executing .* pass|Generating Verilog/i.test(line)) {
+          next = 'Running Yosys RTL synthesis...';
+        } else if (/nextpnr-himbaechel|nextpnr-gowin|Info: Packing|Info: Placing|Info: Routing/i.test(line)) {
+          next = 'Running nextpnr place & route...';
+        } else if (/gowin_pack|Generating bitstream/i.test(line)) {
+          next = 'Packing Gowin bitstream (.fs)...';
+        } else if (/openFPGALoader|JTAG|Erasing|Writing|Verifying/i.test(line)) {
+          next = 'Flashing Tang Nano 9K via JTAG...';
+        }
+        if (next && next !== lastPhase) {
+          lastPhase = next;
+          pushPhase(next);
+        }
+      };
+
+      const runStreamingCommand = (
+        cmd: string,
+        args: string[],
+        cwd: string,
+        timeoutMs: number,
+      ): Promise<number> =>
+        new Promise((resolve, reject) => {
+          const child = spawn(cmd, args, {
+            cwd,
+            env: {
+              ...env,
+              PYTHONUNBUFFERED: '1',
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          activeChild = child;
+
+          let timedOut = false;
+          const timer = setTimeout(() => {
+            timedOut = true;
+            try {
+              child.kill('SIGTERM');
+            } catch {
+              // ignore kill errors
+            }
+          }, timeoutMs);
+
+          const attachStream = (
+            readable: NodeJS.ReadableStream | null,
+            streamKind: 'stdout' | 'stderr',
+          ) => {
+            if (!readable) return;
+            let remainder = '';
+            readable.on('data', (chunk: Buffer) => {
+              const text = remainder + chunk.toString('utf8');
+              const lines = text.split(/\r?\n/);
+              remainder = lines.pop() ?? '';
+              for (const rawLine of lines) {
+                const line = rawLine.trimEnd();
+                if (!line) continue;
+                detectBuildPhase(line);
+                pushLog(streamKind, line);
+              }
+            });
+            readable.on('end', () => {
+              const tail = remainder.trimEnd();
+              if (tail) {
+                detectBuildPhase(tail);
+                pushLog(streamKind, tail);
+              }
+            });
+          };
+
+          attachStream(child.stdout, 'stdout');
+          attachStream(child.stderr, 'stderr');
+
+          child.on('error', (err) => {
+            clearTimeout(timer);
+            activeChild = null;
+            reject(err);
+          });
+
+          child.on('close', (code) => {
+            clearTimeout(timer);
+            activeChild = null;
+            if (timedOut) {
+              reject(new Error(`Build timed out after ${Math.round(timeoutMs / 1000)}s`));
+              return;
+            }
+            resolve(code ?? 1);
+          });
+        });
+
+      pushPhase('Generating LiteX artifacts...');
       const files = generateSoCArtifacts(
         canvas.project,
         canvas.blocks,
@@ -406,7 +582,17 @@ async function startServer() {
         canvas.pinMappings,
       );
       const projectDir = writeGeneratedArtifactsToSandbox(canvas.project.slug, files);
+      writeEvent({ type: 'files', generatedFiles: files });
+      pushLog('info', `[Workspace] Wrote ${files.length} artifacts to .workspace/${canvas.project.slug}/`);
 
+      if (mode === 'generate_script') {
+        pushLog('success', 'LiteX target_tang_nano_9k.py, tang_nano_9k.cst, and generated/csr.{h,json} written to disk.');
+        const jobId = recordBuildJob(id, mode, 'succeeded', false, logs);
+        finish(200, { jobId, mode, simulated: false, status: 'succeeded', generatedFiles: files });
+        return;
+      }
+
+      pushPhase('Checking FPGA toolchain...');
       const deps = await runDependencyChecks();
       const depMap = Object.fromEntries(deps.items.map((d) => [d.id, d]));
       const env = buildToolchainEnv();
@@ -417,26 +603,6 @@ async function startServer() {
         '/opt/ecs-toolchain/venv/bin/python3',
         'python3',
       ].filter(Boolean));
-
-      const now = () => new Date().toLocaleTimeString('en-US', { hour12: false });
-      const logs: BuildLogEntry[] = [];
-      const pushLog = (stream: BuildLogEntry['stream'], message: string) => {
-        logs.push({
-          id: `${Date.now()}_${logs.length}`,
-          timestamp: now(),
-          stream,
-          message,
-        });
-      };
-
-      pushLog('info', `[Workspace] Wrote ${files.length} artifacts to .workspace/${canvas.project.slug}/`);
-
-      if (mode === 'generate_script') {
-        pushLog('success', 'LiteX target_tang_nano_9k.py, tang_nano_9k.cst, and generated/csr.{h,json} written to disk.');
-        const jobId = recordBuildJob(id, mode, 'succeeded', false, logs);
-        res.json({ jobId, mode, simulated: false, status: 'succeeded', logs, generatedFiles: files });
-        return;
-      }
 
       if (mode === 'build_soc') {
         const missing = ['litex', 'yosys', 'nextpnr-gowin', 'riscv-gcc'].filter(
@@ -452,13 +618,12 @@ async function startServer() {
             'Run scripts/install_full_stack_colab.sh (or SoC_Studio_Colab_Runtime.ipynb) and verify in Settings -> Re-Check Toolchain.',
           );
           const jobId = recordBuildJob(id, mode, 'failed', false, logs);
-          res.status(422).json({
+          finish(422, {
             jobId,
             mode,
             simulated: false,
             status: 'failed',
             missingDependencies: missing,
-            logs,
             generatedFiles: files,
           });
           return;
@@ -466,25 +631,28 @@ async function startServer() {
 
         try {
           const scriptPath = resolveSafeWorkspacePath(projectDir, 'target_tang_nano_9k.py');
+          pushPhase('Starting LiteX + Apicula synthesis...');
           pushLog('info', `$ ${pythonBin} ${path.basename(scriptPath)} --toolchain apicula --build`);
-          const { stdout, stderr } = await execFileAsync(
+          const exitCode = await runStreamingCommand(
             pythonBin,
             [scriptPath, '--toolchain', 'apicula', '--build'],
-            { cwd: projectDir, env, timeout: 600_000, maxBuffer: 16 * 1024 * 1024 },
+            projectDir,
+            600_000,
           );
-          if (stdout) stdout.split('\n').forEach((line) => line && pushLog('stdout', line));
-          if (stderr) stderr.split('\n').forEach((line) => line && pushLog('stderr', line));
-          pushLog('success', 'Real LiteX + Yosys + nextpnr bitstream synthesis succeeded.');
-          const jobId = recordBuildJob(id, mode, 'succeeded', false, logs);
-          res.json({ jobId, mode, simulated: false, status: 'succeeded', logs, generatedFiles: files });
+          if (exitCode === 0) {
+            pushLog('success', 'Real LiteX + Yosys + nextpnr bitstream synthesis succeeded.');
+            const jobId = recordBuildJob(id, mode, 'succeeded', false, logs);
+            finish(200, { jobId, mode, simulated: false, status: 'succeeded', generatedFiles: files });
+          } else {
+            pushLog('stderr', `Hardware synthesis failed with exit code ${exitCode}.`);
+            const jobId = recordBuildJob(id, mode, 'failed', false, logs);
+            finish(500, { jobId, mode, simulated: false, status: 'failed', generatedFiles: files });
+          }
           return;
         } catch (err) {
-          const execErr = err as { message: string; stdout?: string; stderr?: string };
-          if (execErr.stdout) execErr.stdout.split('\n').forEach((l) => l && pushLog('stdout', l));
-          if (execErr.stderr) execErr.stderr.split('\n').forEach((l) => l && pushLog('stderr', l));
-          pushLog('stderr', `Hardware synthesis failed: ${execErr.message}`);
+          pushLog('stderr', `Hardware synthesis failed: ${(err as Error).message}`);
           const jobId = recordBuildJob(id, mode, 'failed', false, logs);
-          res.status(500).json({ jobId, mode, simulated: false, status: 'failed', logs, generatedFiles: files });
+          finish(500, { jobId, mode, simulated: false, status: 'failed', generatedFiles: files });
           return;
         }
       }
@@ -493,13 +661,12 @@ async function startServer() {
         if (!depMap['openfpgaloader']?.available) {
           pushLog('stderr', '[TOOLCHAIN MISSING] openFPGALoader binary not found in PATH.');
           const jobId = recordBuildJob(id, mode, 'failed', false, logs);
-          res.status(422).json({
+          finish(422, {
             jobId,
             mode,
             simulated: false,
             status: 'failed',
             missingDependencies: ['openfpgaloader'],
-            logs,
             generatedFiles: files,
           });
           return;
@@ -515,34 +682,44 @@ async function startServer() {
         if (!fs.existsSync(bitPath)) {
           pushLog('stderr', `Bitstream file not found at ${bitPath}. Run 'Build SoC' first.`);
           const jobId = recordBuildJob(id, mode, 'failed', false, logs);
-          res.status(422).json({ jobId, mode, simulated: false, status: 'failed', logs, generatedFiles: files });
+          finish(422, { jobId, mode, simulated: false, status: 'failed', generatedFiles: files });
           return;
         }
 
         try {
           const loaderBin = resolveExecutable(['openFPGALoader']);
+          pushPhase('Flashing Tang Nano 9K via JTAG...');
           pushLog('info', `$ ${loaderBin} -b tangnano9k ${bitPath}`);
-          const { stdout, stderr } = await execFileAsync(
+          const exitCode = await runStreamingCommand(
             loaderBin,
             ['-b', 'tangnano9k', bitPath],
-            { cwd: projectDir, env, timeout: 30_000 },
+            projectDir,
+            60_000,
           );
-          if (stdout) stdout.split('\n').forEach((l) => l && pushLog('stdout', l));
-          if (stderr) stderr.split('\n').forEach((l) => l && pushLog('stderr', l));
-          pushLog('success', 'Bitstream loaded onto Tang Nano 9K via openFPGALoader.');
-          const jobId = recordBuildJob(id, mode, 'succeeded', false, logs);
-          res.json({ jobId, mode, simulated: false, status: 'succeeded', logs, generatedFiles: files });
+          if (exitCode === 0) {
+            pushLog('success', 'Bitstream loaded onto Tang Nano 9K via openFPGALoader.');
+            const jobId = recordBuildJob(id, mode, 'succeeded', false, logs);
+            finish(200, { jobId, mode, simulated: false, status: 'succeeded', generatedFiles: files });
+          } else {
+            pushLog('stderr', `openFPGALoader exited with code ${exitCode}.`);
+            const jobId = recordBuildJob(id, mode, 'failed', false, logs);
+            finish(500, { jobId, mode, simulated: false, status: 'failed', generatedFiles: files });
+          }
           return;
         } catch (err) {
           pushLog('stderr', `openFPGALoader JTAG error: ${(err as Error).message}`);
           const jobId = recordBuildJob(id, mode, 'failed', false, logs);
-          res.status(500).json({ jobId, mode, simulated: false, status: 'failed', logs, generatedFiles: files });
+          finish(500, { jobId, mode, simulated: false, status: 'failed', generatedFiles: files });
           return;
         }
       }
-
     } catch (err) {
-      res.status(500).json({ error: (err as Error).message });
+      if (!res.headersSent) {
+        res.status(500).json({ error: (err as Error).message });
+      } else if (!res.writableEnded) {
+        res.write(`${JSON.stringify({ type: 'done', status: 'failed', error: (err as Error).message })}\n`);
+        res.end();
+      }
     }
   });
 
