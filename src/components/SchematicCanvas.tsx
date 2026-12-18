@@ -136,6 +136,9 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
   const [dragOffset, setDragOffset] = useState<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
   const [panning, setPanning] = useState<{ startX: number; startY: number; scrollLeft: number; scrollTop: number } | null>(null);
   const [wireSource, setWireSource] = useState<{ blockId: string; portId: string } | null>(null);
+  const [wireHoverPos, setWireHoverPos] = useState<{ x: number; y: number } | null>(null);
+  const [selectedNetId, setSelectedNetId] = useState<string | null>(null);
+  const [busSelected, setBusSelected] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement>(null);
   const didAutoFitRef = useRef(false);
@@ -222,9 +225,28 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     return () => vp.removeEventListener('wheel', handleWheel);
   }, []);
 
+  // Allow Escape to cancel active wiring / probe / bus highlight and return to Select
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setWireSource(null);
+        setWireHoverPos(null);
+        setSelectedNetId(null);
+        setBusSelected(false);
+        onToolModeChange('select');
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onToolModeChange]);
+
   const handleMouseDownBlock = (e: React.MouseEvent, block: SchematicBlock) => {
     e.stopPropagation();
     didDragRef.current = false;
+    setSelectedNetId(null);
+    setBusSelected(false);
+    setWireSource(null);
+    setWireHoverPos(null);
     onSelectBlock(block.id);
 
     if (toolMode === 'probe') {
@@ -235,7 +257,11 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
       return;
     }
 
-    if (toolMode !== 'select') return;
+    // Automatically switch to Select when interacting with a block body
+    if (toolMode !== 'select') {
+      onToolModeChange('select');
+    }
+
     const vp = viewportRef.current;
     if (!vp) return;
     const rect = vp.getBoundingClientRect();
@@ -243,6 +269,18 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     const mouseY = (e.clientY - rect.top + vp.scrollTop) / scale;
     setDraggingId(block.id);
     setDragOffset({ dx: mouseX - block.x, dy: mouseY - block.y });
+  };
+
+  const handleDoubleClickBlock = (e: React.MouseEvent, block: SchematicBlock) => {
+    e.stopPropagation();
+    setSelectedNetId(null);
+    setBusSelected(false);
+    onSelectBlock(block.id);
+    onToolModeChange('probe');
+    const addr = block.properties['Base Address'] ?? 'N/A';
+    onProbeInspect(
+      `[PROBE] ${block.instanceName} (${block.title}) | Base: ${addr} | Ports: ${block.ports.map((p) => p.name).join(', ')}`,
+    );
   };
 
   const handleMouseDownViewport = (e: React.MouseEvent) => {
@@ -279,6 +317,14 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
       return;
     }
 
+    if (wireSource) {
+      const rect = vp.getBoundingClientRect();
+      setWireHoverPos({
+        x: (e.clientX - rect.left + vp.scrollLeft) / scale,
+        y: (e.clientY - rect.top + vp.scrollTop) / scale,
+      });
+    }
+
     if (!draggingId) return;
     didDragRef.current = true;
     const rect = vp.getBoundingClientRect();
@@ -306,6 +352,10 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     if (isBlankBackground) {
       onSelectBlock(null);
       setWireSource(null);
+      setWireHoverPos(null);
+      setSelectedNetId(null);
+      setBusSelected(false);
+      onToolModeChange('select');
     }
   };
 
@@ -329,20 +379,72 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
 
   const handlePortClick = (e: React.MouseEvent, block: SchematicBlock, portId: string) => {
     e.stopPropagation();
+    setSelectedNetId(null);
+    setBusSelected(false);
     onSelectBlock(block.id);
-    if (toolMode === 'wire') {
-      if (!wireSource) {
-        setWireSource({ blockId: block.id, portId });
-        onProbeInspect(`[WIRE] Source selected: ${block.instanceName}.${portId}. Click destination port...`);
-      } else if (wireSource.blockId !== block.id) {
-        onAddNet(wireSource.blockId, wireSource.portId, block.id, portId);
-        setWireSource(null);
-      } else {
-        setWireSource(null);
-      }
-    } else if (toolMode === 'probe') {
+
+    if (toolMode === 'probe') {
       onProbeInspect(`[PROBE] Port ${block.instanceName}.${portId} active on Wishbone domain`);
+      return;
     }
+
+    // Automatically activate Wire mode whenever clicking a port directly
+    if (!wireSource) {
+      onToolModeChange('wire');
+      setWireSource({ blockId: block.id, portId });
+      setWireHoverPos(getPortPosition(block, portId));
+      onProbeInspect(`[WIRE] Source selected: ${block.instanceName}.${portId}. Click destination port...`);
+    } else if (wireSource.blockId !== block.id) {
+      onAddNet(wireSource.blockId, wireSource.portId, block.id, portId);
+      setWireSource(null);
+      setWireHoverPos(null);
+      onToolModeChange('select');
+    } else {
+      setWireSource(null);
+      setWireHoverPos(null);
+      onToolModeChange('select');
+    }
+  };
+
+  const handleBusClick = (e: React.MouseEvent, tapNet?: SchematicNet) => {
+    e.stopPropagation();
+    setWireSource(null);
+    setWireHoverPos(null);
+    onSelectBlock(null);
+    setBusSelected(true);
+    setSelectedNetId(tapNet?.id ?? null);
+    onToolModeChange('bus');
+
+    const busNets = nets.filter(
+      (n) => n.fromBlockId === 'bus_wishbone' || n.toBlockId === 'bus_wishbone',
+    );
+    if (tapNet) {
+      const otherId = tapNet.fromBlockId === 'bus_wishbone' ? tapNet.toBlockId : tapNet.fromBlockId;
+      const otherBlk = blocks.find((b) => b.id === otherId);
+      const otherPort = tapNet.fromBlockId === 'bus_wishbone' ? tapNet.toPortId : tapNet.fromPortId;
+      const baseAddr = otherBlk?.properties['Base Address'] ?? 'N/A';
+      onProbeInspect(
+        `[BUS] Wishbone tap: ${otherBlk?.instanceName ?? otherId}.${otherPort} | Base: ${baseAddr} | Total attached: ${busNets.length}`,
+      );
+    } else {
+      onProbeInspect(
+        `[BUS] LiteX Wishbone Interconnect (Crossbar) | 32-bit | 4.0GiB Address Space | ${busNets.length} connected ports`,
+      );
+    }
+  };
+
+  const handleNetProbeClick = (e: React.MouseEvent, net: SchematicNet) => {
+    e.stopPropagation();
+    setWireSource(null);
+    setWireHoverPos(null);
+    setBusSelected(false);
+    setSelectedNetId(net.id);
+    onToolModeChange('probe');
+    const fromBlk = blocks.find((b) => b.id === net.fromBlockId);
+    const toBlk = blocks.find((b) => b.id === net.toBlockId);
+    onProbeInspect(
+      `[PROBE] Net ${fromBlk?.instanceName ?? net.fromBlockId}.${net.fromPortId} -> ${toBlk?.instanceName ?? net.toBlockId}.${net.toPortId} (${net.netType.toUpperCase()})`,
+    );
   };
 
   // Off-chip physical pin tags cleanly fanned out below right side of each peripheral block (zero overlap!)
@@ -369,6 +471,11 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
           className="cursor-pointer"
           onClick={(e) => {
             e.stopPropagation();
+            setBusSelected(false);
+            setSelectedNetId(null);
+            setWireSource(null);
+            setWireHoverPos(null);
+            onToolModeChange('probe');
             onSelectPin(pin);
           }}
         >
@@ -430,6 +537,11 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                 onClick={() => {
                   onToolModeChange(tool.id);
                   setWireSource(null);
+                  setWireHoverPos(null);
+                  setBusSelected(tool.id === 'bus');
+                  if (tool.id !== 'probe' && tool.id !== 'bus') {
+                    setSelectedNetId(null);
+                  }
                 }}
                 className={`flex items-center gap-1.5 px-2.5 py-1 rounded-[3px] text-[11.5px] font-medium transition-colors whitespace-nowrap ${
                   active
@@ -458,7 +570,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
 
         {wireSource && (
           <div className="px-2.5 py-1 bg-[#FEF2F2] border border-[#F5C2C2] text-[#C43E3E] text-[11px] font-medium rounded-[4px]">
-            Wiring from {wireSource.portId} — click target port
+            Wiring from {wireSource.portId} — click target port (Esc to cancel)
           </div>
         )}
       </div>
@@ -545,22 +657,32 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                 );
               })()}
 
-              {/* Central Horizontal Thick Wishbone Interconnect Bus */}
-              <line
-                x1={BUS_START_X}
-                y1={BUS_Y}
-                x2={BUS_END_X}
-                y2={BUS_Y}
-                stroke="#1E3A5F"
-                strokeWidth="4.5"
-                strokeLinecap="square"
-                className="pointer-events-none"
-              />
+              {/* Central Horizontal Thick Wishbone Interconnect Bus (Click -> auto Bus mode) */}
+              <g className="cursor-pointer" onClick={(e) => handleBusClick(e)}>
+                <line
+                  x1={BUS_START_X}
+                  y1={BUS_Y}
+                  x2={BUS_END_X}
+                  y2={BUS_Y}
+                  stroke="transparent"
+                  strokeWidth="16"
+                />
+                <line
+                  x1={BUS_START_X}
+                  y1={BUS_Y}
+                  x2={BUS_END_X}
+                  y2={BUS_Y}
+                  stroke={busSelected ? '#C43E3E' : '#1E3A5F'}
+                  strokeWidth={busSelected ? '5.2' : '4.5'}
+                  strokeLinecap="square"
+                />
+              </g>
 
               {/* Bus Drops & Orthogonal Nets */}
               {nets.map((net) => {
                 const fromBus = net.fromBlockId === 'bus_wishbone';
                 const toBus = net.toBlockId === 'bus_wishbone';
+                const isNetSelected = selectedNetId === net.id;
 
                 if (fromBus || toBus) {
                   const blk = blocks.find(
@@ -570,53 +692,71 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                   const portId = fromBus ? net.toPortId : net.fromPortId;
                   const p = getPortPosition(blk, portId);
                   const port = blk.ports.find((pt) => pt.id === portId);
+                  const tapStroke = isNetSelected || busSelected ? '#C43E3E' : '#1E3A5F';
 
                   if (port?.side === 'bottom') {
                     return (
-                      <g key={net.id} className="pointer-events-none">
+                      <g
+                        key={net.id}
+                        className="cursor-pointer"
+                        onClick={(e) => handleBusClick(e, net)}
+                      >
+                        <line x1={p.x} y1={p.y} x2={p.x} y2={BUS_Y} stroke="transparent" strokeWidth="12" />
                         <line
                           x1={p.x}
                           y1={p.y}
                           x2={p.x}
                           y2={BUS_Y}
-                          stroke="#1E3A5F"
-                          strokeWidth="2.8"
+                          stroke={tapStroke}
+                          strokeWidth={isNetSelected ? '3.4' : '2.8'}
                         />
-                        <rect x={p.x - 3.5} y={p.y - 3.5} width="7" height="7" fill="#1E3A5F" />
+                        <rect x={p.x - 3.5} y={p.y - 3.5} width="7" height="7" fill={tapStroke} />
                       </g>
                     );
                   }
 
                   if (port?.side === 'right') {
                     const dropX = p.x + 18;
+                    const pts = `${p.x},${p.y} ${dropX},${p.y} ${dropX},${BUS_Y}`;
                     return (
-                      <g key={net.id} className="pointer-events-none">
+                      <g
+                        key={net.id}
+                        className="cursor-pointer"
+                        onClick={(e) => handleBusClick(e, net)}
+                      >
+                        <polyline points={pts} fill="none" stroke="transparent" strokeWidth="12" />
                         <polyline
-                          points={`${p.x},${p.y} ${dropX},${p.y} ${dropX},${BUS_Y}`}
+                          points={pts}
                           fill="none"
-                          stroke="#1E3A5F"
-                          strokeWidth="2.8"
+                          stroke={tapStroke}
+                          strokeWidth={isNetSelected ? '3.4' : '2.8'}
                         />
-                        <rect x={p.x - 3.5} y={p.y - 3.5} width="7" height="7" fill="#1E3A5F" />
+                        <rect x={p.x - 3.5} y={p.y - 3.5} width="7" height="7" fill={tapStroke} />
                       </g>
                     );
                   }
 
                   const tapX = p.x - 16;
+                  const pts = `${tapX},${BUS_Y} ${tapX},${p.y} ${p.x},${p.y}`;
                   return (
-                    <g key={net.id} className="pointer-events-none">
+                    <g
+                      key={net.id}
+                      className="cursor-pointer"
+                      onClick={(e) => handleBusClick(e, net)}
+                    >
+                      <polyline points={pts} fill="none" stroke="transparent" strokeWidth="12" />
                       <polyline
-                        points={`${tapX},${BUS_Y} ${tapX},${p.y} ${p.x},${p.y}`}
+                        points={pts}
                         fill="none"
-                        stroke="#1E3A5F"
-                        strokeWidth="2.8"
+                        stroke={tapStroke}
+                        strokeWidth={isNetSelected ? '3.4' : '2.8'}
                       />
-                      <rect x={p.x - 3.5} y={p.y - 3.5} width="7" height="7" fill="#1E3A5F" />
+                      <rect x={p.x - 3.5} y={p.y - 3.5} width="7" height="7" fill={tapStroke} />
                     </g>
                   );
                 }
 
-                // Point-to-point Signal / IRQ orthogonal routing (routed neatly to CPU left trunk)
+                // Point-to-point Signal / IRQ orthogonal routing (Click -> auto Probe mode)
                 const fromBlk = blocks.find((b) => b.id === net.fromBlockId);
                 const toBlk = blocks.find((b) => b.id === net.toBlockId);
                 if (!fromBlk || !toBlk) return null;
@@ -633,19 +773,24 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                       ? `${p1.x},${p1.y} ${fromBlk.x + fromBlk.width + 12},${p1.y} ${fromBlk.x + fromBlk.width + 12},${cpuIrqY} ${toBlk.x},${cpuIrqY}`
                       : `${p1.x},${p1.y} ${p1.x + 14},${p1.y} ${p1.x + 14},${BUS_Y + 34} ${trunkX},${BUS_Y + 34} ${trunkX},${cpuIrqY + 8} ${toBlk.x},${cpuIrqY + 8}`;
                   return (
-                    <g key={net.id} className="pointer-events-none">
+                    <g
+                      key={net.id}
+                      className="cursor-pointer"
+                      onClick={(e) => handleNetProbeClick(e, net)}
+                    >
+                      <polyline points={points} fill="none" stroke="transparent" strokeWidth="10" />
                       <polyline
                         points={points}
                         fill="none"
-                        stroke="#2563EB"
-                        strokeWidth="1.2"
+                        stroke={isNetSelected ? '#C43E3E' : '#2563EB'}
+                        strokeWidth={isNetSelected ? '2.2' : '1.2'}
                       />
                       <circle
                         cx={p1.x}
                         cy={p1.y}
                         r="2.8"
                         fill="#FFFFFF"
-                        stroke="#2563EB"
+                        stroke={isNetSelected ? '#C43E3E' : '#2563EB'}
                         strokeWidth="1.2"
                       />
                     </g>
@@ -655,32 +800,61 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                 const routeX = Math.round((p1.x + p2.x) / 2);
                 const points = `${p1.x},${p1.y} ${routeX},${p1.y} ${routeX},${p2.y} ${p2.x},${p2.y}`;
                 return (
-                  <g key={net.id} className="pointer-events-none">
+                  <g
+                    key={net.id}
+                    className="cursor-pointer"
+                    onClick={(e) => handleNetProbeClick(e, net)}
+                  >
+                    <polyline points={points} fill="none" stroke="transparent" strokeWidth="10" />
                     <polyline
                       points={points}
                       fill="none"
-                      stroke={isIrq ? '#2563EB' : '#475569'}
-                      strokeWidth="1.2"
+                      stroke={isNetSelected ? '#C43E3E' : isIrq ? '#2563EB' : '#475569'}
+                      strokeWidth={isNetSelected ? '2.2' : '1.2'}
                     />
                     <circle
                       cx={p1.x}
                       cy={p1.y}
                       r="2.8"
                       fill="#FFFFFF"
-                      stroke="#2563EB"
+                      stroke={isNetSelected ? '#C43E3E' : '#2563EB'}
                       strokeWidth="1.2"
                     />
                   </g>
                 );
               })}
 
+              {/* Rubber-band preview line when auto-wiring between ports */}
+              {wireSource && wireHoverPos && (() => {
+                const srcBlk = blocks.find((b) => b.id === wireSource.blockId);
+                if (!srcBlk) return null;
+                const p1 = getPortPosition(srcBlk, wireSource.portId);
+                return (
+                  <polyline
+                    points={`${p1.x},${p1.y} ${wireHoverPos.x},${p1.y} ${wireHoverPos.x},${wireHoverPos.y}`}
+                    fill="none"
+                    stroke="#C43E3E"
+                    strokeWidth="1.5"
+                    strokeDasharray="4 3"
+                    className="pointer-events-none"
+                  />
+                );
+              })()}
+
               {/* Off-Chip Physical Pin Tags */}
               {blocks.map((blk) => renderPinTagsForBlock(blk))}
             </svg>
 
-            {/* Wishbone Bus Label Tag */}
-            <div
-              className="absolute bg-white border border-[#CBD5E1] px-2.5 py-0.5 text-[10.5px] font-semibold text-[#1E293B] tracking-tight shadow-2xs pointer-events-none whitespace-nowrap"
+            {/* Wishbone Bus Label Tag (Click -> auto Bus mode) */}
+            <button
+              type="button"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => handleBusClick(e)}
+              className={`absolute bg-white border px-2.5 py-0.5 text-[10.5px] font-semibold tracking-tight shadow-2xs whitespace-nowrap cursor-pointer transition-colors ${
+                busSelected
+                  ? 'border-[#C43E3E] text-[#C43E3E] bg-[#FEF2F2]'
+                  : 'border-[#CBD5E1] text-[#1E293B] hover:border-[#C43E3E]'
+              }`}
               style={{
                 left: 382,
                 top: BUS_Y - 11,
@@ -688,7 +862,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
               }}
             >
               ==== LiteX Wishbone Interconnect (Crossbar) ====
-            </div>
+            </button>
 
             {/* PSoC Creator-Style Schematic Blocks (Strict border-radius: 0px, single clean thin border) */}
             {blocks.map((block) => {
@@ -705,6 +879,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                 <div
                   key={block.id}
                   onMouseDown={(e) => handleMouseDownBlock(e, block)}
+                  onDoubleClick={(e) => handleDoubleClickBlock(e, block)}
                   onClick={(e) => e.stopPropagation()}
                   style={{
                     left: block.x,
@@ -779,18 +954,25 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                       </div>
                     )}
 
-                    {/* Ports anchored cleanly inside dedicated band (never overlapping badge or title) */}
+                    {/* Ports anchored cleanly inside dedicated band (Click -> auto Wire mode) */}
                     {block.ports.map((port) => {
                       const topOffset = getPortYOffsetInBody(block, port.id) - 7;
+                      const isWireSrc =
+                        wireSource?.blockId === block.id && wireSource?.portId === port.id;
 
                       if (port.side === 'bottom') {
                         return (
                           <button
                             key={port.id}
                             type="button"
+                            title={`Wire from/to ${block.instanceName}.${port.name}`}
                             onMouseDown={(e) => e.stopPropagation()}
                             onClick={(e) => handlePortClick(e, block, port.id)}
-                            className="absolute bottom-1 left-1/2 -translate-x-1/2 text-[9px] font-mono-tech text-slate-700 hover:text-[#C43E3E] whitespace-nowrap"
+                            className={`absolute bottom-1 left-1/2 -translate-x-1/2 text-[9px] font-mono-tech whitespace-nowrap cursor-crosshair transition-colors ${
+                              isWireSrc
+                                ? 'text-[#C43E3E] font-semibold underline'
+                                : 'text-slate-700 hover:text-[#C43E3E]'
+                            }`}
                           >
                             {port.name}
                           </button>
@@ -802,10 +984,15 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                           <button
                             key={port.id}
                             type="button"
+                            title={`Wire from/to ${block.instanceName}.${port.name}`}
                             onMouseDown={(e) => e.stopPropagation()}
                             onClick={(e) => handlePortClick(e, block, port.id)}
                             style={{ top: topOffset }}
-                            className="absolute left-1.5 text-[9px] font-mono-tech text-slate-700 hover:text-[#C43E3E] whitespace-nowrap"
+                            className={`absolute left-1.5 text-[9px] font-mono-tech whitespace-nowrap cursor-crosshair transition-colors ${
+                              isWireSrc
+                                ? 'text-[#C43E3E] font-semibold underline'
+                                : 'text-slate-700 hover:text-[#C43E3E]'
+                            }`}
                           >
                             {port.name}
                           </button>
@@ -816,10 +1003,15 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                         <button
                           key={port.id}
                           type="button"
+                          title={`Wire from/to ${block.instanceName}.${port.name}`}
                           onMouseDown={(e) => e.stopPropagation()}
                           onClick={(e) => handlePortClick(e, block, port.id)}
                           style={{ top: topOffset }}
-                          className="absolute right-1.5 text-[9px] font-mono-tech text-slate-700 hover:text-[#C43E3E] whitespace-nowrap"
+                          className={`absolute right-1.5 text-[9px] font-mono-tech whitespace-nowrap cursor-crosshair transition-colors ${
+                            isWireSrc
+                              ? 'text-[#C43E3E] font-semibold underline'
+                              : 'text-slate-700 hover:text-[#C43E3E]'
+                          }`}
                         >
                           {port.name}
                         </button>
