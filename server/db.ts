@@ -1,0 +1,452 @@
+import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createDefaultPresetCanvas } from '../src/lib/defaultProject.ts';
+import type {
+  BuildLogEntry,
+  PinMapping,
+  Project,
+  ProjectCanvasPayload,
+  SchematicBlock,
+  SchematicNet,
+} from '../src/types/soc.ts';
+
+const WORKSPACE_ROOT = path.resolve(process.cwd(), '.workspace');
+const DB_PATH = path.join(WORKSPACE_ROOT, 'embedded_creator.db');
+
+let dbInstance: DatabaseSync | null = null;
+
+export function getWorkspaceRoot(): string {
+  fs.mkdirSync(WORKSPACE_ROOT, { recursive: true });
+  return WORKSPACE_ROOT;
+}
+
+export function getDb(): DatabaseSync {
+  if (dbInstance) return dbInstance;
+  getWorkspaceRoot();
+  const db = new DatabaseSync(DB_PATH);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA foreign_keys = ON;');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS projects (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      slug TEXT NOT NULL UNIQUE,
+      target_board TEXT NOT NULL,
+      target_fpga TEXT NOT NULL,
+      sys_clk_hz INTEGER NOT NULL DEFAULT 27000000,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS schematic_blocks (
+      id TEXT NOT NULL,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      block_type TEXT NOT NULL,
+      category TEXT NOT NULL,
+      header_color TEXT NOT NULL,
+      title TEXT NOT NULL,
+      instance_name TEXT NOT NULL,
+      subtitle TEXT,
+      badge_text TEXT,
+      body_lines_json TEXT,
+      x INTEGER NOT NULL,
+      y INTEGER NOT NULL,
+      width INTEGER NOT NULL,
+      height INTEGER NOT NULL,
+      properties_json TEXT NOT NULL,
+      ports_json TEXT NOT NULL,
+      PRIMARY KEY (project_id, id)
+    );
+
+    CREATE TABLE IF NOT EXISTS schematic_nets (
+      id TEXT NOT NULL,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      net_type TEXT NOT NULL,
+      from_block_id TEXT NOT NULL,
+      from_port_id TEXT NOT NULL,
+      to_block_id TEXT NOT NULL,
+      to_port_id TEXT NOT NULL,
+      PRIMARY KEY (project_id, id)
+    );
+
+    CREATE TABLE IF NOT EXISTS pin_mappings (
+      id TEXT NOT NULL,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      block_id TEXT NOT NULL,
+      signal_name TEXT NOT NULL,
+      pin_label TEXT NOT NULL,
+      gpio_name TEXT NOT NULL,
+      package_pin TEXT NOT NULL,
+      io_standard TEXT NOT NULL,
+      direction TEXT NOT NULL,
+      side TEXT NOT NULL,
+      board_y INTEGER NOT NULL,
+      icon_kind TEXT NOT NULL,
+      PRIMARY KEY (project_id, id)
+    );
+
+    CREATE TABLE IF NOT EXISTS build_jobs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      mode TEXT NOT NULL,
+      status TEXT NOT NULL,
+      simulated INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS build_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      job_id INTEGER NOT NULL REFERENCES build_jobs(id) ON DELETE CASCADE,
+      stream TEXT NOT NULL,
+      message TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
+  seedInitialProjects(db);
+  dbInstance = db;
+  return db;
+}
+
+function seedInitialProjects(db: DatabaseSync): void {
+  const row = db.prepare('SELECT COUNT(*) as cnt FROM projects').get() as { cnt: number };
+  if (row && row.cnt > 0) return;
+
+  const insertProj = db.prepare(
+    `INSERT INTO projects (name, slug, target_board, target_fpga, sys_clk_hz)
+     VALUES (?, ?, ?, ?, ?)`,
+  );
+
+  const res1 = insertProj.run(
+    'litex_tang_nano9k_picorv',
+    'litex_tang_nano9k_picorv',
+    'Sipeed Tang Nano 9K',
+    'GW1NR-9C',
+    27000000,
+  );
+  const id1 = Number(res1.lastInsertRowid);
+  const preset1 = createDefaultPresetCanvas(id1, 'picorv32');
+  saveCanvasInDb(db, id1, preset1.blocks, preset1.nets, preset1.pinMappings);
+
+  const res2 = insertProj.run(
+    'litex_tang_nano9k_vexriscv_iot',
+    'litex_tang_nano9k_vexriscv_iot',
+    'Sipeed Tang Nano 9K',
+    'GW1NR-9C',
+    40000000,
+  );
+  const id2 = Number(res2.lastInsertRowid);
+  const preset2 = createDefaultPresetCanvas(id2, 'vexriscv');
+  saveCanvasInDb(db, id2, preset2.blocks, preset2.nets, preset2.pinMappings);
+}
+
+export function listProjects(): Project[] {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT id, name, slug, target_board, target_fpga, sys_clk_hz, created_at, updated_at
+       FROM projects ORDER BY id ASC`,
+    )
+    .all() as Array<{
+    id: number;
+    name: string;
+    slug: string;
+    target_board: string;
+    target_fpga: string;
+    sys_clk_hz: number;
+    created_at: string;
+    updated_at: string;
+  }>;
+
+  return rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    slug: r.slug,
+    targetBoard: r.target_board,
+    targetFpga: r.target_fpga,
+    sysClkHz: r.sys_clk_hz,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  }));
+}
+
+export function getProjectById(projectId: number): Project | null {
+  const db = getDb();
+  const r = db
+    .prepare(
+      `SELECT id, name, slug, target_board, target_fpga, sys_clk_hz, created_at, updated_at
+       FROM projects WHERE id = ?`,
+    )
+    .get(projectId) as
+    | {
+        id: number;
+        name: string;
+        slug: string;
+        target_board: string;
+        target_fpga: string;
+        sys_clk_hz: number;
+        created_at: string;
+        updated_at: string;
+      }
+    | undefined;
+
+  if (!r) return null;
+  return {
+    id: r.id,
+    name: r.name,
+    slug: r.slug,
+    targetBoard: r.target_board,
+    targetFpga: r.target_fpga,
+    sysClkHz: r.sys_clk_hz,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function createProject(
+  name: string,
+  slug: string,
+  targetBoard: string,
+  targetFpga: string,
+  preset: 'picorv32' | 'vexriscv' = 'picorv32',
+): Project {
+  const db = getDb();
+  const res = db
+    .prepare(
+      `INSERT INTO projects (name, slug, target_board, target_fpga, sys_clk_hz)
+       VALUES (?, ?, ?, ?, ?)`,
+    )
+    .run(name, slug, targetBoard, targetFpga, preset === 'vexriscv' ? 40000000 : 27000000);
+
+  const id = Number(res.lastInsertRowid);
+  const initial = createDefaultPresetCanvas(id, preset);
+  saveCanvasInDb(db, id, initial.blocks, initial.nets, initial.pinMappings);
+  return getProjectById(id)!;
+}
+
+export function getProjectCanvas(projectId: number): ProjectCanvasPayload | null {
+  const project = getProjectById(projectId);
+  if (!project) return null;
+
+  const db = getDb();
+  const blockRows = db
+    .prepare(
+      `SELECT id, project_id, block_type, category, header_color, title, instance_name,
+              subtitle, badge_text, body_lines_json, x, y, width, height, properties_json, ports_json
+       FROM schematic_blocks WHERE project_id = ?`,
+    )
+    .all(projectId) as Array<Record<string, unknown>>;
+
+  const netRows = db
+    .prepare(
+      `SELECT id, project_id, name, net_type, from_block_id, from_port_id, to_block_id, to_port_id
+       FROM schematic_nets WHERE project_id = ?`,
+    )
+    .all(projectId) as Array<Record<string, unknown>>;
+
+  const pinRows = db
+    .prepare(
+      `SELECT id, project_id, block_id, signal_name, pin_label, gpio_name, package_pin,
+              io_standard, direction, side, board_y, icon_kind
+       FROM pin_mappings WHERE project_id = ?`,
+    )
+    .all(projectId) as Array<Record<string, unknown>>;
+
+  const blocks: SchematicBlock[] = blockRows.map((r) => ({
+    id: String(r.id),
+    projectId: Number(r.project_id),
+    blockType: String(r.block_type) as SchematicBlock['blockType'],
+    category: String(r.category) as SchematicBlock['category'],
+    headerColor: String(r.header_color) as SchematicBlock['headerColor'],
+    title: String(r.title),
+    instanceName: String(r.instance_name),
+    subtitle: r.subtitle ? String(r.subtitle) : undefined,
+    badgeText: r.badge_text ? String(r.badge_text) : undefined,
+    bodyLines: r.body_lines_json ? (JSON.parse(String(r.body_lines_json)) as string[]) : undefined,
+    x: Number(r.x),
+    y: Number(r.y),
+    width: Number(r.width),
+    height: Number(r.height),
+    properties: JSON.parse(String(r.properties_json)) as Record<string, string | number | boolean>,
+    ports: JSON.parse(String(r.ports_json)) as SchematicBlock['ports'],
+  }));
+
+  const nets: SchematicNet[] = netRows.map((r) => ({
+    id: String(r.id),
+    projectId: Number(r.project_id),
+    name: String(r.name),
+    netType: String(r.net_type) as SchematicNet['netType'],
+    fromBlockId: String(r.from_block_id),
+    fromPortId: String(r.from_port_id),
+    toBlockId: String(r.to_block_id),
+    toPortId: String(r.to_port_id),
+  }));
+
+  const pinMappings: PinMapping[] = pinRows.map((r) => ({
+    id: String(r.id),
+    projectId: Number(r.project_id),
+    blockId: String(r.block_id),
+    signalName: String(r.signal_name),
+    pinLabel: String(r.pin_label),
+    gpioName: String(r.gpio_name),
+    packagePin: String(r.package_pin),
+    ioStandard: String(r.io_standard),
+    direction: String(r.direction) as PinMapping['direction'],
+    side: String(r.side) as PinMapping['side'],
+    boardY: Number(r.board_y),
+    iconKind: String(r.icon_kind) as PinMapping['iconKind'],
+  }));
+
+  return { project, blocks, nets, pinMappings };
+}
+
+export function saveProjectCanvas(
+  projectId: number,
+  blocks: SchematicBlock[],
+  nets: SchematicNet[],
+  pinMappings: PinMapping[],
+  targetBoard?: string,
+): void {
+  const db = getDb();
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    if (targetBoard) {
+      db.prepare(`UPDATE projects SET target_board = ?, updated_at = datetime('now') WHERE id = ?`).run(
+        targetBoard,
+        projectId,
+      );
+    } else {
+      db.prepare(`UPDATE projects SET updated_at = datetime('now') WHERE id = ?`).run(projectId);
+    }
+    saveCanvasInDb(db, projectId, blocks, nets, pinMappings);
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+}
+
+function saveCanvasInDb(
+  db: DatabaseSync,
+  projectId: number,
+  blocks: SchematicBlock[],
+  nets: SchematicNet[],
+  pinMappings: PinMapping[],
+): void {
+  db.prepare('DELETE FROM schematic_blocks WHERE project_id = ?').run(projectId);
+  db.prepare('DELETE FROM schematic_nets WHERE project_id = ?').run(projectId);
+  db.prepare('DELETE FROM pin_mappings WHERE project_id = ?').run(projectId);
+
+  const insertBlk = db.prepare(
+    `INSERT INTO schematic_blocks
+     (id, project_id, block_type, category, header_color, title, instance_name, subtitle, badge_text, body_lines_json, x, y, width, height, properties_json, ports_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  for (const b of blocks) {
+    insertBlk.run(
+      b.id,
+      projectId,
+      b.blockType,
+      b.category,
+      b.headerColor,
+      b.title,
+      b.instanceName,
+      b.subtitle ?? null,
+      b.badgeText ?? null,
+      b.bodyLines ? JSON.stringify(b.bodyLines) : null,
+      Math.round(b.x),
+      Math.round(b.y),
+      Math.round(b.width),
+      Math.round(b.height),
+      JSON.stringify(b.properties),
+      JSON.stringify(b.ports),
+    );
+  }
+
+  const insertNet = db.prepare(
+    `INSERT INTO schematic_nets (id, project_id, name, net_type, from_block_id, from_port_id, to_block_id, to_port_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  for (const n of nets) {
+    insertNet.run(n.id, projectId, n.name, n.netType, n.fromBlockId, n.fromPortId, n.toBlockId, n.toPortId);
+  }
+
+  const insertPin = db.prepare(
+    `INSERT INTO pin_mappings
+     (id, project_id, block_id, signal_name, pin_label, gpio_name, package_pin, io_standard, direction, side, board_y, icon_kind)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  for (const p of pinMappings) {
+    insertPin.run(
+      p.id,
+      projectId,
+      p.blockId,
+      p.signalName,
+      p.pinLabel,
+      p.gpioName,
+      p.packagePin,
+      p.ioStandard,
+      p.direction,
+      p.side,
+      p.boardY,
+      p.iconKind,
+    );
+  }
+}
+
+export function recordBuildJob(
+  projectId: number,
+  mode: string,
+  status: string,
+  simulated: boolean,
+  logs: BuildLogEntry[],
+): number {
+  const db = getDb();
+  const res = db
+    .prepare(`INSERT INTO build_jobs (project_id, mode, status, simulated) VALUES (?, ?, ?, ?)`)
+    .run(projectId, mode, status, simulated ? 1 : 0);
+  const jobId = Number(res.lastInsertRowid);
+
+  const insertLog = db.prepare(`INSERT INTO build_logs (job_id, stream, message) VALUES (?, ?, ?)`);
+  for (const l of logs) {
+    insertLog.run(jobId, l.stream, l.message);
+  }
+  return jobId;
+}
+
+export function listBuildJobs(projectId: number): Array<{
+  id: number;
+  mode: string;
+  status: string;
+  createdAt: string;
+  logCount: number;
+}> {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT bj.id, bj.mode, bj.status, bj.created_at,
+              (SELECT COUNT(*) FROM build_logs bl WHERE bl.job_id = bj.id) as log_count
+       FROM build_jobs bj
+       WHERE bj.project_id = ?
+       ORDER BY bj.id DESC
+       LIMIT 20`,
+    )
+    .all(projectId) as Array<{
+    id: number;
+    mode: string;
+    status: string;
+    created_at: string;
+    log_count: number;
+  }>;
+
+  return rows.map((r) => ({
+    id: r.id,
+    mode: r.mode,
+    status: r.status,
+    createdAt: r.created_at,
+    logCount: r.log_count,
+  }));
+}

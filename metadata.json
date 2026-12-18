@@ -1,0 +1,6 @@
+{
+  "name": "EmbeddedCreatorStudio",
+  "description": "Visual SoC block editor for LiteX PicoRV32 FPGA designs and Yocto RISC-V BSPs targeting the Sipeed Tang Nano 9K (GW1NR-9C).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
