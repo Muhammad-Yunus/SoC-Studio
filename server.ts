@@ -134,7 +134,7 @@ async function runDependencyChecks(): Promise<DepCheckReport> {
       name: 'LiteX & LiteX-Boards (sipeed_tang_nano_9k)',
       category: 'LiteX & Boards',
       cmds: pythonCandidates,
-      args: ['-c', 'import litex, migen, litex_boards.platforms.sipeed_tang_nano_9k as p; print(f"LiteX ready ({p.Platform().device})")'],
+      args: ['-c', 'import litex, migen, litex_boards.platforms.sipeed_tang_nano_9k as p; dev = p.Platform(toolchain="apicula").device; print(f"LiteX ready ({dev})")'],
       requiredFor: 'SoCCore RTL & Wishbone crossbar generation',
     },
     {
@@ -466,11 +466,11 @@ async function startServer() {
 
         try {
           const scriptPath = resolveSafeWorkspacePath(projectDir, 'target_tang_nano_9k.py');
-          pushLog('info', `$ ${pythonBin} ${path.basename(scriptPath)} --build`);
+          pushLog('info', `$ ${pythonBin} ${path.basename(scriptPath)} --toolchain apicula --build`);
           const { stdout, stderr } = await execFileAsync(
             pythonBin,
-            [scriptPath, '--build'],
-            { cwd: projectDir, env, timeout: 180_000, maxBuffer: 4 * 1024 * 1024 },
+            [scriptPath, '--toolchain', 'apicula', '--build'],
+            { cwd: projectDir, env, timeout: 600_000, maxBuffer: 16 * 1024 * 1024 },
           );
           if (stdout) stdout.split('\n').forEach((line) => line && pushLog('stdout', line));
           if (stderr) stderr.split('\n').forEach((line) => line && pushLog('stderr', line));

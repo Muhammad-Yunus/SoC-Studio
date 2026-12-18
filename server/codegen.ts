@@ -308,8 +308,8 @@ export function generateSoCArtifacts(
   });
 
   pyLines.push('class TangNano9KStudioSoC(SoCCore):');
-  pyLines.push(`    def __init__(self, sys_clk_freq=${sysClkMHz}_000_000, **kwargs):`);
-  pyLines.push('        platform = sipeed_tang_nano_9k.Platform()');
+  pyLines.push(`    def __init__(self, sys_clk_freq=${sysClkMHz}_000_000, toolchain="apicula", **kwargs):`);
+  pyLines.push('        platform = sipeed_tang_nano_9k.Platform(toolchain=toolchain)');
   if (ioEntries.length > 0) {
     pyLines.push('        platform.add_extension(_studio_io)');
   }
@@ -427,10 +427,11 @@ export function generateSoCArtifacts(
   pyLines.push('    parser.add_argument("--build", action="store_true", help="Build bitstream")');
   pyLines.push('    parser.add_argument("--load",  action="store_true", help="Load SRAM bitstream via openFPGALoader")');
   pyLines.push('    parser.add_argument("--flash", action="store_true", help="Flash bitstream to SPI Flash")');
+  pyLines.push('    parser.add_argument("--toolchain", default="apicula", choices=["apicula", "gowin"], help="FPGA synthesis toolchain (default: apicula for OSS CAD Suite)")');
   pyLines.push('    builder_args(parser)');
   pyLines.push('    args = parser.parse_args()');
   pyLines.push('');
-  pyLines.push('    soc = TangNano9KStudioSoC()');
+  pyLines.push('    soc = TangNano9KStudioSoC(toolchain=args.toolchain)');
   pyLines.push('    builder_kwargs = builder_argdict(args)');
   pyLines.push('    if not builder_kwargs.get("csr_json"):');
   pyLines.push('        builder_kwargs["csr_json"] = "generated/csr.json"');
