@@ -3,6 +3,8 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   FileText,
   RefreshCw,
   Terminal,
@@ -54,12 +56,82 @@ export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = (
   const [cmdInput, setCmdInput] = useState('');
   const [telemetry, setTelemetry] = useState<TelemetryData | null>(null);
   const [loadingTelemetry, setLoadingTelemetry] = useState(false);
+  const [panelHeight, setPanelHeight] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('soc_studio_bottom_height'));
+      if (Number.isFinite(saved) && saved >= 64 && saved <= 600) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 96;
+  });
+  const [isResizing, setIsResizing] = useState(false);
+  const dragStateRef = useRef<{ startY: number; startHeight: number } | null>(null);
+  const lastExpandedHeightRef = useRef<number>(260);
 
   const termEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     termEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [logs, activeTab]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('soc_studio_bottom_height', String(panelHeight));
+    } catch {
+      // ignore storage errors
+    }
+    if (panelHeight >= 180) {
+      lastExpandedHeightRef.current = panelHeight;
+    }
+  }, [panelHeight]);
+
+  useEffect(() => {
+    if (!isResizing) return;
+
+    const handlePointerMove = (e: PointerEvent) => {
+      if (!dragStateRef.current) return;
+      const deltaY = dragStateRef.current.startY - e.clientY;
+      const maxHeight = Math.max(240, Math.floor(window.innerHeight * 0.65));
+      const next = Math.min(maxHeight, Math.max(64, Math.round(dragStateRef.current.startHeight + deltaY)));
+      setPanelHeight(next);
+    };
+
+    const handlePointerUp = () => {
+      dragStateRef.current = null;
+      setIsResizing(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+
+    document.body.style.cursor = 'ns-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+    return () => {
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+    };
+  }, [isResizing]);
+
+  const handleResizeStart = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    dragStateRef.current = { startY: e.clientY, startHeight: panelHeight };
+    setIsResizing(true);
+  };
+
+  const handleToggleExpand = () => {
+    const maxHeight = Math.max(240, Math.floor(window.innerHeight * 0.65));
+    if (panelHeight > 160) {
+      setPanelHeight(96);
+    } else {
+      setPanelHeight(Math.min(maxHeight, Math.max(220, lastExpandedHeightRef.current)));
+    }
+  };
 
   const fetchTelemetry = useCallback(async () => {
     setLoadingTelemetry(true);
@@ -139,14 +211,33 @@ export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = (
   };
 
   return (
-    <div className="shrink-0 flex flex-col bg-white border-t border-[#E2E4E8] select-none">
+    <div className="shrink-0 relative flex flex-col bg-white border-t border-[#E2E4E8] select-none">
+      {/* Top Drag Handle for Vertical Resize */}
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize bottom panel"
+        title="Drag up or down to resize panel"
+        onPointerDown={handleResizeStart}
+        onDoubleClick={handleToggleExpand}
+        className={`group absolute -top-[4px] left-0 right-0 h-[8px] z-20 cursor-ns-resize flex items-center justify-center touch-none ${
+          isResizing ? 'bg-[#CE3B34]/20' : 'hover:bg-[#CE3B34]/15'
+        } transition-colors`}
+      >
+        <div
+          className={`h-[2px] w-10 rounded-full transition-colors ${
+            isResizing ? 'bg-[#CE3B34]' : 'bg-slate-300/80 group-hover:bg-[#CE3B34]'
+          }`}
+        />
+      </div>
+
       {/* Docked Panel Tabs */}
       <div className="h-[32px] px-3 border-b border-[#ECEEF2] flex items-center justify-between bg-[#FAFAFC]">
         <div className="flex items-center gap-4 h-full">
           {(
             [
               { id: 'output', label: 'Output', icon: FileText },
-              { id: 'terminal', label: '>_ Terminal', icon: Terminal },
+              { id: 'terminal', label: 'Terminal', icon: Terminal },
               {
                 id: 'problems',
                 label: `Problems${drcIssues.length > 0 ? ` (${drcIssues.length})` : ''}`,
@@ -196,11 +287,27 @@ export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = (
               <span>Clear</span>
             </button>
           )}
+          <button
+            type="button"
+            onClick={handleToggleExpand}
+            title={panelHeight > 160 ? 'Restore panel height' : 'Expand panel height'}
+            aria-label={panelHeight > 160 ? 'Restore panel height' : 'Expand panel height'}
+            className="p-0.5 rounded-[3px] text-slate-500 hover:text-slate-900 hover:bg-slate-200/60 transition-colors"
+          >
+            {panelHeight > 160 ? (
+              <ChevronDown className="w-3.5 h-3.5" />
+            ) : (
+              <ChevronUp className="w-3.5 h-3.5" />
+            )}
+          </button>
         </div>
       </div>
 
       {/* Panel Body */}
-      <div className="h-[118px] overflow-y-auto px-3 py-2 bg-white">
+      <div
+        style={{ height: `${panelHeight}px` }}
+        className="overflow-y-auto px-3 py-1.5 bg-white select-text"
+      >
         {activeTab === 'terminal' && (
           <div className="font-mono-tech text-[11.5px] leading-[1.6] space-y-0.5">
             {logs.map((entry) => (

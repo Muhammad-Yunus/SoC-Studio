@@ -11,7 +11,7 @@ sudo apt-get install -y \
   gawk wget git diffstat unzip texinfo gcc g++ build-essential \
   chrpath socat cpio python3 python3-pip python3-pexpect python3-venv \
   xz-utils debianutils iputils-ping python3-git python3-jinja2 \
-  libegl1-mesa libsdl1.2-dev pylint xterm python3-subunit mesa-common-dev \
+  libegl1 libsdl1.2-dev pylint xterm python3-subunit mesa-common-dev \
   zstd liblz4-tool openfpgaloader
 
 echo "[2/4] Installing OSS CAD Suite (Yosys, nextpnr-gowin, gowin_pack, RISC-V GCC)..."

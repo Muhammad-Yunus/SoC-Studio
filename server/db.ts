@@ -285,20 +285,31 @@ export function getProjectCanvas(projectId: number): ProjectCanvasPayload | null
     toPortId: String(r.to_port_id),
   }));
 
-  const pinMappings: PinMapping[] = pinRows.map((r) => ({
-    id: String(r.id),
-    projectId: Number(r.project_id),
-    blockId: String(r.block_id),
-    signalName: String(r.signal_name),
-    pinLabel: String(r.pin_label),
-    gpioName: String(r.gpio_name),
-    packagePin: String(r.package_pin),
-    ioStandard: String(r.io_standard),
-    direction: String(r.direction) as PinMapping['direction'],
-    side: String(r.side) as PinMapping['side'],
-    boardY: Number(r.board_y),
-    iconKind: String(r.icon_kind) as PinMapping['iconKind'],
-  }));
+  const PIN_SORT_ORDER: Record<string, number> = {
+    pin_uart_tx: 1,
+    pin_uart_rx: 2,
+    pin_pwm_0: 3,
+    pin_led_0: 4,
+    pin_led_1: 5,
+    pin_led_2: 6,
+  };
+
+  const pinMappings: PinMapping[] = pinRows
+    .map((r) => ({
+      id: String(r.id),
+      projectId: Number(r.project_id),
+      blockId: String(r.block_id),
+      signalName: String(r.signal_name),
+      pinLabel: String(r.pin_label),
+      gpioName: String(r.gpio_name),
+      packagePin: String(r.package_pin),
+      ioStandard: String(r.io_standard),
+      direction: String(r.direction) as PinMapping['direction'],
+      side: String(r.side) as PinMapping['side'],
+      boardY: Number(r.board_y),
+      iconKind: String(r.icon_kind) as PinMapping['iconKind'],
+    }))
+    .sort((a, b) => (PIN_SORT_ORDER[a.id] ?? 99) - (PIN_SORT_ORDER[b.id] ?? 99));
 
   return { project, blocks, nets, pinMappings };
 }

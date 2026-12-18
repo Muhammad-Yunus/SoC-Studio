@@ -1,8 +1,32 @@
-# SoC Studio
+<div align="center">
+  <img src="./docs/logo.svg" alt="SoC Studio Logo" width="84" height="84" />
+  <h1>SoC Studio</h1>
+  <p>
+    Visual SoC block editor and code generator for <strong>LiteX + PicoRV32 / VexRiscv</strong> FPGA systems
+    and <strong>Yocto Project</strong> RISC-V BSP configurations targeting the
+    <strong>Sipeed Tang Nano 9K (Gowin GW1NR-9C)</strong>.
+  </p>
 
-**SoC Studio** is a visual SoC block editor and code generator for **LiteX + PicoRV32 / VexRiscv** FPGA systems and **Yocto Project** RISC-V BSP configurations targeting the **Sipeed Tang Nano 9K (Gowin GW1NR-9C)**.
+  <p>
+    <img src="https://img.shields.io/badge/Target-Sipeed_Tang_Nano_9K-CE3B34?style=flat-square" alt="Target Sipeed Tang Nano 9K" />
+    <img src="https://img.shields.io/badge/FPGA-Gowin_GW1NR--9C-1E3A5F?style=flat-square" alt="FPGA Gowin GW1NR-9C" />
+    <img src="https://img.shields.io/badge/SoC-LiteX_Wishbone-2563EB?style=flat-square" alt="SoC LiteX" />
+    <img src="https://img.shields.io/badge/CPU-PicoRV32_%7C_VexRiscv-059669?style=flat-square" alt="RISC-V CPU" />
+    <img src="https://img.shields.io/badge/BSP-Yocto_Scarthgap-7C3AED?style=flat-square" alt="Yocto Project" />
+    <img src="https://img.shields.io/badge/Frontend-React_19_%7C_Fluent_UI-0078D4?style=flat-square" alt="React 19 Fluent UI" />
+    <img src="https://img.shields.io/badge/Database-SQLite-0F172A?style=flat-square" alt="SQLite" />
+  </p>
 
-![SoC Studio Screenshot](./docs/soc_studio_screenshot.jpg)
+  <p>
+    <a href="https://colab.research.google.com/github/Muhammad-Yunus/SoC-Studio/blob/main/SoC_Studio_Colab_Runtime.ipynb" target="_blank" rel="noopener noreferrer">
+      <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab" height="28" />
+    </a>
+  </p>
+</div>
+
+<p align="center">
+  <img src="./docs/soc_studio_screenshot.jpg" alt="SoC Studio Screenshot" width="100%" />
+</p>
 
 ## Features
 

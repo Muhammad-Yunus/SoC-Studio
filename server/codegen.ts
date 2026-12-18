@@ -207,7 +207,11 @@ export function generateSoCArtifacts(
   pyLines.push('    args = parser.parse_args()');
   pyLines.push('');
   pyLines.push('    soc = TangNano9KStudioSoC()');
-  pyLines.push('    builder = Builder(soc, **builder_argdict(args), csr_json="generated/csr.json", csr_header="generated/csr.h")');
+  pyLines.push('    builder_kwargs = builder_argdict(args)');
+  pyLines.push('    if not builder_kwargs.get("csr_json"):');
+  pyLines.push('        builder_kwargs["csr_json"] = "generated/csr.json"');
+  pyLines.push('    os.makedirs(os.path.dirname(builder_kwargs["csr_json"]) or ".", exist_ok=True)');
+  pyLines.push('    builder = Builder(soc, **builder_kwargs)');
   pyLines.push('    builder.build(run=args.build)');
   pyLines.push('');
   pyLines.push('    if args.load:');
