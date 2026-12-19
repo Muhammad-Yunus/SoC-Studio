@@ -1724,6 +1724,7 @@ async function startServer() {
 
       const cmd = useDirectTerm ? litexTermCandidate : pythonBin;
       const baseArgs = [
+        '--serial-boot',
         '--kernel',
         binPath,
         '--kernel-adr',
@@ -1733,16 +1734,22 @@ async function startServer() {
         '--safe',
         port,
       ];
-      const args = useDirectTerm ? baseArgs : ['-m', 'litex.tools.litex_term', ...baseArgs];
+      const args = useDirectTerm ? baseArgs : ['-u', '-m', 'litex.tools.litex_term', ...baseArgs];
 
       writeEvent({ type: 'phase', label: `Uploading firmware via ${port} @ ${baud}...` });
-      pushLog('info', `[UART Upload] Close MobaXterm/PuTTY on ${port}, then press reset button S2 (Pin 3) on Tang Nano 9K.`);
+      pushLog(
+        'info',
+        `[UART Upload] Ensure MobaXterm/PuTTY on ${port} is closed. Auto-triggering 'serialboot' via --serial-boot (or press S2 while waiting).`,
+      );
       pushLog('info', `$ ${path.basename(cmd)} ${args.join(' ')}`);
 
       let activeProc: ReturnType<typeof spawn> | null = null;
       let uploadCompleted = false;
+      let finishedByBoot = false;
       let timedOut = false;
+      let postBootTimer: ReturnType<typeof setTimeout> | null = null;
       res.on('close', () => {
+        if (postBootTimer) clearTimeout(postBootTimer);
         if (!res.writableEnded && activeProc && !activeProc.killed) {
           try {
             activeProc.kill('SIGTERM');
@@ -1756,13 +1763,16 @@ async function startServer() {
         const child = spawn(cmd, args, {
           cwd: fwDir,
           env: { ...env, PYTHONUNBUFFERED: '1' },
-          stdio: ['ignore', 'pipe', 'pipe'],
+          stdio: ['pipe', 'pipe', 'pipe'],
         });
         activeProc = child;
         const timer = setTimeout(() => {
           timedOut = true;
           if (!uploadCompleted) {
-            pushLog('warn', 'litex_term timed out after 45s. Close other serial terminals, press S2, and retry.');
+            pushLog(
+              'warn',
+              'litex_term timed out after 45s. Close other serial terminals, verify board is at litex> or press S2 AFTER starting upload.',
+            );
           }
           try {
             child.kill('SIGTERM');
@@ -1771,19 +1781,32 @@ async function startServer() {
           }
         }, 45_000);
         const handleLine = (kind: 'stdout' | 'stderr', line: string) => {
-          if (!line.trim()) return;
-          pushLog(kind, line.trimEnd());
-          if (/executing booted program|upload complete/i.test(line)) {
+          const trimmed = line.trimEnd();
+          if (!trimmed.trim()) return;
+          pushLog(kind, trimmed);
+          if (
+            !uploadCompleted &&
+            /executing booted program|upload complete|uploaded \d+ bytes|bare-metal firmware boot/i.test(trimmed)
+          ) {
             uploadCompleted = true;
+            // Allow ~4s of live UART output so the boot banner/ticks appear, then release COM port cleanly.
+            postBootTimer = setTimeout(() => {
+              finishedByBoot = true;
+              try {
+                child.kill('SIGTERM');
+              } catch {
+                // ignore
+              }
+            }, 4_000);
           }
         };
         const attach = (stream: NodeJS.ReadableStream | null, kind: 'stdout' | 'stderr') => {
           if (!stream) return;
           let rem = '';
           stream.on('data', (chunk: Buffer) => {
-            const lines = (rem + chunk.toString('utf8')).split(/\r?\n/);
-            rem = lines.pop() ?? '';
-            for (const l of lines) handleLine(kind, l);
+            const parts = (rem + chunk.toString('utf8')).split(/\r\n|\n|\r/);
+            rem = parts.pop() ?? '';
+            for (const p of parts) handleLine(kind, p);
           });
           stream.on('end', () => handleLine(kind, rem));
         };
@@ -1791,17 +1814,19 @@ async function startServer() {
         attach(child.stderr, 'stderr');
         child.on('error', (err) => {
           clearTimeout(timer);
+          if (postBootTimer) clearTimeout(postBootTimer);
           pushLog('stderr', `Failed to start litex_term: ${err.message}`);
           resolve(127);
         });
         child.on('close', (exitCode) => {
           clearTimeout(timer);
+          if (postBootTimer) clearTimeout(postBootTimer);
           resolve(exitCode ?? 1);
         });
       });
 
-      if (code === 0 || (uploadCompleted && timedOut)) {
-        pushLog('success', `Firmware uploaded to ${params.sramBaseHex} over ${port}.`);
+      if (code === 0 || finishedByBoot || (uploadCompleted && timedOut)) {
+        pushLog('success', `Firmware uploaded to ${params.sramBaseHex} over ${port}. Serial port released.`);
         writeEvent({ type: 'done', status: 'succeeded' });
       } else {
         pushLog('stderr', `litex_term exited with code ${code}.`);

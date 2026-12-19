@@ -415,7 +415,7 @@ export function generateDefaultMainC(params: FirmwareSoCParams): string {
  * Target: Sipeed Tang Nano 9K (${params.cpuType.toUpperCase()} @ ${params.sysClkMHz} MHz, ${Math.round(params.sramSizeBytes / 1024)} KiB SRAM)
  *
  * Upload without re-synthesizing FPGA:
- *   litex_term --kernel firmware.bin --kernel-adr ${params.sramBaseHex} COM10 --speed ${params.baudRate}
+ *   litex_term --serial-boot --kernel firmware.bin --kernel-adr ${params.sramBaseHex} COM10 --speed ${params.baudRate}
  */
 
 #include <stdint.h>
@@ -530,7 +530,7 @@ $(TARGET).bin: $(TARGET).elf
 \t$(OBJCOPY) -O binary $< $@
 
 upload: $(TARGET).bin
-\tlitex_term --kernel $< --kernel-adr ${params.sramBaseHex} COM10 --speed ${params.baudRate}
+\tlitex_term --serial-boot --kernel $< --kernel-adr ${params.sramBaseHex} COM10 --speed ${params.baudRate}
 
 clean:
 \trm -rf build
