@@ -66,12 +66,12 @@ function isWindowsAppsStub(filePath: string): boolean {
   return IS_WINDOWS && filePath.toLowerCase().includes('\\microsoft\\windowsapps\\');
 }
 
-function buildToolchainEnv(): NodeJS.ProcessEnv {
+function getWindowsOssRoot(): string | undefined {
+  if (!IS_WINDOWS) return undefined;
   const home = os.homedir();
   const ossRootEnv =
     process.env.OSS_CAD_SUITE_ROOT ||
     (process.env.OSS_CAD_SUITE_BIN ? path.dirname(process.env.OSS_CAD_SUITE_BIN) : undefined);
-
   const winOssRoots = [
     ossRootEnv,
     path.join(home, '.ecs-toolchain', 'oss-cad-suite'),
@@ -82,10 +82,27 @@ function buildToolchainEnv(): NodeJS.ProcessEnv {
     'D:\\oss-cad-suite',
     'D:\\tools\\oss-cad-suite',
   ].filter((p): p is string => Boolean(p));
+  return winOssRoots.find((dir) => fs.existsSync(path.join(dir, 'bin', 'yosys.exe')));
+}
 
-  const detectedWinOssRoot = IS_WINDOWS
-    ? winOssRoots.find((dir) => fs.existsSync(path.join(dir, 'bin', 'yosys.exe')))
-    : undefined;
+function buildToolchainEnv(): NodeJS.ProcessEnv {
+  const home = os.homedir();
+  const ossRootEnv =
+    process.env.OSS_CAD_SUITE_ROOT ||
+    (process.env.OSS_CAD_SUITE_BIN ? path.dirname(process.env.OSS_CAD_SUITE_BIN) : undefined);
+
+  const detectedWinOssRoot = getWindowsOssRoot();
+  const winOssRoots = [
+    detectedWinOssRoot,
+    ossRootEnv,
+    path.join(home, '.ecs-toolchain', 'oss-cad-suite'),
+    path.join(home, 'oss-cad-suite'),
+    'C:\\oss-cad-suite',
+    'C:\\tools\\oss-cad-suite',
+    'C:\\FPGA\\oss-cad-suite',
+    'D:\\oss-cad-suite',
+    'D:\\tools\\oss-cad-suite',
+  ].filter((p): p is string => Boolean(p));
 
   const candidatePaths: Array<string | undefined> = IS_WINDOWS
     ? [
@@ -97,9 +114,11 @@ function buildToolchainEnv(): NodeJS.ProcessEnv {
         'C:\\Program Files (x86)\\GnuWin32\\bin',
         'C:\\Program Files\\Git\\usr\\bin',
         process.env.OSS_CAD_SUITE_BIN,
-        detectedWinOssRoot ? path.join(detectedWinOssRoot, 'bin') : undefined,
-        detectedWinOssRoot ? path.join(detectedWinOssRoot, 'lib') : undefined,
-        ...winOssRoots.flatMap((dir) => [path.join(dir, 'bin'), path.join(dir, 'lib')]),
+        ...winOssRoots.flatMap((dir) => [
+          path.join(dir, 'bin'),
+          path.join(dir, 'lib'),
+          path.join(dir, 'py3bin'),
+        ]),
       ]
     : [
         process.env.LITEX_VENV_BIN,
@@ -114,20 +133,30 @@ function buildToolchainEnv(): NodeJS.ProcessEnv {
         '/opt/ecs-toolchain/riscv-gcc/bin',
       ];
 
+  // Clone env cleanly; on Windows collapse any duplicate Path/PATH keys into one PATH
+  // so CreateProcessW never shadows our prepended OSS CAD Suite bin/lib/py3bin entries.
+  const env: NodeJS.ProcessEnv = {};
+  let existingPath = '';
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (k.toLowerCase() === 'path') {
+      existingPath = existingPath ? `${existingPath}${path.delimiter}${v}` : v;
+      continue;
+    }
+    if (IS_WINDOWS && (k.toLowerCase() === 'pythonhome' || k.toLowerCase() === 'pythonpath')) {
+      continue;
+    }
+    env[k] = v;
+  }
+
   const extraPaths = Array.from(
     new Set(candidatePaths.filter((p): p is string => Boolean(p && fs.existsSync(p)))),
   );
-  const mergedPath = [...extraPaths, process.env.PATH ?? ''].filter(Boolean).join(path.delimiter);
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    PATH: mergedPath,
-    ...(IS_WINDOWS && !process.env.PYTHONUTF8 ? { PYTHONUTF8: '1' } : {}),
-  };
+  const existingSegments = existingPath.split(path.delimiter).filter(Boolean);
+  env.PATH = Array.from(new Set([...extraPaths, ...existingSegments])).join(path.delimiter);
 
   if (IS_WINDOWS) {
-    // Avoid OSS CAD Suite's PYTHONHOME/PYTHONPATH breaking the isolated LiteX venv
-    delete env.PYTHONHOME;
-    delete env.PYTHONPATH;
+    if (!env.PYTHONUTF8) env.PYTHONUTF8 = '1';
     if (detectedWinOssRoot) {
       env.YOSYSHQ_ROOT = env.YOSYSHQ_ROOT || detectedWinOssRoot;
       const sojDir = path.join(detectedWinOssRoot, 'share', 'openFPGALoader');
@@ -142,7 +171,9 @@ function buildToolchainEnv(): NodeJS.ProcessEnv {
 function resolveExecutable(candidates: string[]): string {
   const env = buildToolchainEnv();
   const pathDirs = (env.PATH ?? '').split(path.delimiter).filter(Boolean);
-  const winExts = IS_WINDOWS ? ['', '.exe', '.cmd', '.bat'] : [''];
+  // On Windows, prefer .exe/.cmd/.bat BEFORE extensionless POSIX shell scripts
+  // (OSS CAD Suite ships both bare wrapper files and .exe binaries).
+  const winExts = IS_WINDOWS ? ['.exe', '.cmd', '.bat', ''] : [''];
 
   for (const candidate of candidates) {
     if (path.isAbsolute(candidate) && fs.existsSync(candidate) && !isWindowsAppsStub(candidate)) {
@@ -171,21 +202,68 @@ function resolveSafeWorkspacePath(baseDir: string, ...segments: string[]): strin
   return target;
 }
 
+function firstNonEmptyLine(text: string): string {
+  return (
+    text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find(Boolean) ?? ''
+  );
+}
+
 async function checkCommand(
   candidates: string[],
   args: string[],
 ): Promise<{ available: boolean; version: string | null; binaryPath: string }> {
   const exe = resolveExecutable(candidates);
   const env = buildToolchainEnv();
+  const ossRoot = getWindowsOssRoot();
+  const isOssTool =
+    IS_WINDOWS &&
+    Boolean(ossRoot) &&
+    candidates.some((c) => /^(yosys|nextpnr|openfpgaloader)/i.test(path.basename(c)));
+
   try {
     const { stdout, stderr } = await execFileAsync(exe, args, {
       env,
-      timeout: 4000,
+      cwd: isOssTool ? ossRoot : undefined,
+      timeout: 15000,
       maxBuffer: 512 * 1024,
+      windowsHide: true,
     });
-    const text = (stdout || stderr || '').trim().split('\n')[0] ?? '';
+    const text = firstNonEmptyLine(`${stdout}\n${stderr}`);
     return { available: true, version: text.slice(0, 90) || 'installed', binaryPath: exe };
-  } catch {
+  } catch (err) {
+    // Fallback for Windows OSS CAD Suite tools that require environment.bat
+    if (isOssTool && ossRoot) {
+      const envBat = path.join(ossRoot, 'environment.bat');
+      if (fs.existsSync(envBat)) {
+        for (const cmdName of candidates) {
+          try {
+            const safeArgs = args.map((a) => a.replace(/"/g, '')).join(' ');
+            const { stdout, stderr } = await execFileAsync(
+              process.env.ComSpec || 'cmd.exe',
+              ['/d', '/s', '/c', `call "${envBat}" >nul 2>&1 && ${cmdName} ${safeArgs}`],
+              {
+                env,
+                cwd: ossRoot,
+                timeout: 15000,
+                maxBuffer: 512 * 1024,
+                windowsHide: true,
+              },
+            );
+            const text = firstNonEmptyLine(`${stdout}\n${stderr}`);
+            if (text) {
+              return { available: true, version: text.slice(0, 90), binaryPath: exe };
+            }
+          } catch {
+            // Try next candidate
+          }
+        }
+      }
+    }
+    const e = err as Error & { code?: string | number; stderr?: string };
+    console.warn(`[check-deps] Failed running ${exe} ${args.join(' ')}: ${e.code ?? ''} ${e.message}`);
     return { available: false, version: null, binaryPath: exe };
   }
 }
