@@ -830,6 +830,7 @@ try {
     Write-Log OK "Base Python: $($pyInfo.Version) ($($pyInfo.Path))"
 
     $venvPython = Join-Path $VenvDir 'Scripts\python.exe'
+    $venvPython3 = Join-Path $VenvDir 'Scripts\python3.exe'
     $venvScripts = Join-Path $VenvDir 'Scripts'
 
     if (-not (Test-Path -LiteralPath $venvPython)) {
@@ -840,6 +841,13 @@ try {
         }
     } else {
         Write-Log OK "Reusing existing Python venv: $VenvDir"
+    }
+
+    # Ensure python3.exe exists inside the venv so LiteX Makefiles calling `python3`
+    # do not fall through to OSS CAD Suite's lib\python3.exe (which lacks litex).
+    if (-not (Test-Path -LiteralPath $venvPython3)) {
+        Copy-Item -LiteralPath $venvPython -Destination $venvPython3 -Force
+        Write-Log OK "Created venv alias: $venvPython3"
     }
 
     Write-Log INFO "Upgrading pip, setuptools, wheel..."

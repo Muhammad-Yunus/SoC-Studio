@@ -933,6 +933,24 @@ async function startServer() {
           let shortBuildDir: string | null = null;
 
           if (IS_WINDOWS) {
+            // LiteX bios/Makefile invokes `python3 -m litex.soc.software.crcfbigen`,
+            // while Windows venv only creates python.exe. Without venv python3.exe,
+            // PATH falls through to OSS CAD Suite's lib\python3.exe (no litex module).
+            const pyDir = path.dirname(pythonBin);
+            const py3Path = path.join(pyDir, 'python3.exe');
+            if (
+              path.basename(pythonBin).toLowerCase() === 'python.exe' &&
+              fs.existsSync(pythonBin) &&
+              !fs.existsSync(py3Path)
+            ) {
+              try {
+                fs.copyFileSync(pythonBin, py3Path);
+                pushLog('info', `[Windows] Created venv alias ${py3Path} for LiteX Makefiles.`);
+              } catch (aliasErr) {
+                pushLog('warn', `[Windows] Could not create python3.exe alias: ${(aliasErr as Error).message}`);
+              }
+            }
+
             // Avoid Windows MAX_PATH (260 chars) in Meson + riscv-none-elf-gcc (cc1.exe)
             // when building pythondata_software_picolibc from a deep repo folder.
             const homeDriveRoot = path.parse(os.homedir()).root;

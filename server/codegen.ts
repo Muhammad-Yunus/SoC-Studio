@@ -475,6 +475,9 @@ export function generateSoCArtifacts(
   pyLines.push('            if isinstance(cmd, (list, tuple)) and cmd and os.path.basename(str(cmd[0])).lower() in ("make", "make.exe"):');
   pyLines.push('                _win_normalize_mak(_win_vmak_path())');
   pyLines.push('                cmd = [x.replace("\\\\", "/") if (isinstance(x, str) and ":\\\\" in x) else x for x in cmd]');
+  pyLines.push('                if not any(isinstance(x, str) and x.startswith("PYTHON=") for x in cmd):');
+  pyLines.push('                    import sys as _sys');
+  pyLines.push('                    cmd.append("PYTHON=" + _sys.executable.replace("\\\\", "/"))');
   pyLines.push('            return _orig_check_call(cmd, *_a, **_kw)');
   pyLines.push('        _sp.check_call = _win_posix_check_call');
   pyLines.push('    builder.build(run=args.build)');
