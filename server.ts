@@ -1716,21 +1716,32 @@ async function startServer() {
         });
       };
 
+      const params = extractSoCParams(canvas.project, canvas.blocks, canvas.pinMappings);
       const env = buildToolchainEnv();
       const pythonBin = resolveExecutable(getPythonCandidates());
       const litexTermCandidate = resolveExecutable(['litex_term']);
       const useDirectTerm = path.isAbsolute(litexTermCandidate) && fs.existsSync(litexTermCandidate);
 
       const cmd = useDirectTerm ? litexTermCandidate : pythonBin;
-      const args = useDirectTerm
-        ? ['--kernel', binPath, '--speed', String(baud), '--no-ident', '--safe', port]
-        : ['-m', 'litex.tools.litex_term', '--kernel', binPath, '--speed', String(baud), '--no-ident', '--safe', port];
+      const baseArgs = [
+        '--kernel',
+        binPath,
+        '--kernel-adr',
+        params.sramBaseHex,
+        '--speed',
+        String(baud),
+        '--safe',
+        port,
+      ];
+      const args = useDirectTerm ? baseArgs : ['-m', 'litex.tools.litex_term', ...baseArgs];
 
       writeEvent({ type: 'phase', label: `Uploading firmware via ${port} @ ${baud}...` });
       pushLog('info', `[UART Upload] Close MobaXterm/PuTTY on ${port}, then press reset button S2 (Pin 3) on Tang Nano 9K.`);
       pushLog('info', `$ ${path.basename(cmd)} ${args.join(' ')}`);
 
       let activeProc: ReturnType<typeof spawn> | null = null;
+      let uploadCompleted = false;
+      let timedOut = false;
       res.on('close', () => {
         if (!res.writableEnded && activeProc && !activeProc.killed) {
           try {
@@ -1749,26 +1760,32 @@ async function startServer() {
         });
         activeProc = child;
         const timer = setTimeout(() => {
-          pushLog('warn', 'litex_term timed out after 45s. Close other serial terminals and retry.');
+          timedOut = true;
+          if (!uploadCompleted) {
+            pushLog('warn', 'litex_term timed out after 45s. Close other serial terminals, press S2, and retry.');
+          }
           try {
             child.kill('SIGTERM');
           } catch {
             // ignore
           }
         }, 45_000);
+        const handleLine = (kind: 'stdout' | 'stderr', line: string) => {
+          if (!line.trim()) return;
+          pushLog(kind, line.trimEnd());
+          if (/executing booted program|upload complete/i.test(line)) {
+            uploadCompleted = true;
+          }
+        };
         const attach = (stream: NodeJS.ReadableStream | null, kind: 'stdout' | 'stderr') => {
           if (!stream) return;
           let rem = '';
           stream.on('data', (chunk: Buffer) => {
             const lines = (rem + chunk.toString('utf8')).split(/\r?\n/);
             rem = lines.pop() ?? '';
-            for (const l of lines) {
-              if (l.trim()) pushLog(kind, l.trimEnd());
-            }
+            for (const l of lines) handleLine(kind, l);
           });
-          stream.on('end', () => {
-            if (rem.trim()) pushLog(kind, rem.trimEnd());
-          });
+          stream.on('end', () => handleLine(kind, rem));
         };
         attach(child.stdout, 'stdout');
         attach(child.stderr, 'stderr');
@@ -1783,8 +1800,8 @@ async function startServer() {
         });
       });
 
-      if (code === 0) {
-        pushLog('success', `Firmware uploaded over ${port}.`);
+      if (code === 0 || (uploadCompleted && timedOut)) {
+        pushLog('success', `Firmware uploaded to ${params.sramBaseHex} over ${port}.`);
         writeEvent({ type: 'done', status: 'succeeded' });
       } else {
         pushLog('stderr', `litex_term exited with code ${code}.`);
