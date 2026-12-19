@@ -68,13 +68,26 @@ $DetectedOss = Find-OssCadSuiteAuto -HintPath $OssCadSuitePath
 if ($DetectedOss) {
     $ossBin = Join-Path $DetectedOss 'bin'
     $ossLib = Join-Path $DetectedOss 'lib'
+    $ossSoj = Join-Path $DetectedOss 'share\openFPGALoader'
+    $env:YOSYSHQ_ROOT = $DetectedOss
+    if (Test-Path -LiteralPath $ossSoj -PathType Container) {
+        $env:OPENFPGALOADER_SOJ_DIR = $ossSoj
+    }
     if ($env:PATH -notlike "*$ossBin*") {
-        $env:PATH = "$ossBin;$env:PATH"
+        $env:PATH = "$env:PATH;$ossBin"
     }
     if ((Test-Path -LiteralPath $ossLib -PathType Container) -and ($env:PATH -notlike "*$ossLib*")) {
-        $env:PATH = "$ossLib;$env:PATH"
+        $env:PATH = "$env:PATH;$ossLib"
     }
 }
+
+# Ensure isolated LiteX venv\Scripts takes precedence over OSS CAD Suite's bundled Python
+$VenvScriptsDir = Join-Path $ToolchainRoot 'venv\Scripts'
+if ((Test-Path -LiteralPath $VenvScriptsDir -PathType Container) -and ($env:PATH -notlike "$VenvScriptsDir*")) {
+    $env:PATH = "$VenvScriptsDir;$env:PATH"
+}
+Remove-Item Env:\PYTHONHOME -ErrorAction SilentlyContinue
+Remove-Item Env:\PYTHONPATH -ErrorAction SilentlyContinue
 
 $script:PassCount = 0
 $script:FailCount = 0
@@ -104,7 +117,8 @@ function Report-Warn {
 
 function Resolve-RealPython {
     $pyCandidates = New-Object System.Collections.Generic.List[string]
-    if ($env:LITEX_PYTHON) { $pyCandidates.Add($env:LITEX_PYTHON) }
+    $envLitexPy = [Environment]::GetEnvironmentVariable('LITEX_PYTHON')
+    if ($envLitexPy) { $pyCandidates.Add($envLitexPy) }
     $pyCandidates.Add((Join-Path $ToolchainRoot 'venv\Scripts\python.exe'))
     $pyCandidates.Add((Join-Path $ToolchainRoot 'venv\bin\python.exe'))
 
@@ -118,8 +132,10 @@ function Resolve-RealPython {
         # Skip Microsoft Store zero-byte stub alias
         if ($p -like '*\Microsoft\WindowsApps\*') { continue }
         try {
-            $out = & $p --version 2>&1 | Select-Object -First 1
-            if ($LASTEXITCODE -eq 0 -and "$out" -match 'Python 3\.') {
+            $out = & $p --version 2>&1
+            $lines = @($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' })
+            $first = if ($lines.Count -gt 0) { $lines[0] } else { '' }
+            if ($LASTEXITCODE -eq 0 -and $first -match 'Python 3\.') {
                 return $p
             }
         } catch {
@@ -136,21 +152,46 @@ function Check-Binary {
         [string[]]$Names,
         [string]$Hint = ''
     )
+    $lastError = ''
     foreach ($name in $Names) {
         $cmd = Get-Command $name -ErrorAction SilentlyContinue
         if ($cmd -and $cmd.Source -and ($cmd.Source -notlike '*\Microsoft\WindowsApps\*')) {
             try {
+                $global:LASTEXITCODE = 0
                 $output = & $cmd.Source @FlagArgs 2>&1
-                $firstLine = ($output | Select-Object -First 1 | Out-String).Trim()
+                $exitCode = $global:LASTEXITCODE
+                $lines = @($output | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' })
+                $firstLine = if ($lines.Count -gt 0) { $lines[0] } else { '' }
+
+                # If OSS CAD Suite yosys.exe needed environment.ps1 (DLLs / env vars), try isolated subshell
+                if ((-not $firstLine -or $exitCode -lt 0) -and $DetectedOss -and ($name -like 'yosys*')) {
+                    $ossEnvPs1 = Join-Path $DetectedOss 'environment.ps1'
+                    if (Test-Path -LiteralPath $ossEnvPs1) {
+                        $escapedEnvPs1 = $ossEnvPs1 -replace "'", "''"
+                        $global:LASTEXITCODE = 0
+                        $subOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& { . '$escapedEnvPs1'; $name $($FlagArgs -join ' ') }" 2>&1
+                        $subLines = @($subOut | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' })
+                        if ($subLines.Count -gt 0 -and $global:LASTEXITCODE -eq 0) {
+                            Report-Pass "$Label ($name)" $subLines[0] "$($cmd.Source) [via environment.ps1]"
+                            return $true
+                        }
+                    }
+                }
+
+                if ($exitCode -lt 0 -or ((-not $firstLine) -and $exitCode -ne 0)) {
+                    $lastError = "$($cmd.Source) exited with code $exitCode"
+                    continue
+                }
                 if (-not $firstLine) { $firstLine = 'installed' }
                 Report-Pass "$Label ($name)" $firstLine $cmd.Source
                 return $true
             } catch {
-                # Fall through to next candidate name
+                $lastError = "$($cmd.Source): $($_.Exception.Message)"
             }
         }
     }
-    Report-Fail $Label ("Tried: " + ($Names -join ', ')) $Hint
+    $reason = if ($lastError) { $lastError } else { "Tried: " + ($Names -join ', ') }
+    Report-Fail $Label $reason $Hint
     return $false
 }
 

@@ -143,17 +143,40 @@ function Get-EnvValue {
 function Invoke-NativeFirstLine {
     param(
         [string]$FilePath,
-        [string[]]$Arguments
+        [string[]]$Arguments,
+        [string[]]$PrependPaths = @(),
+        [hashtable]$ExtraEnv = @{}
     )
-    $prev = $ErrorActionPreference
+    $prevEap = $ErrorActionPreference
+    $prevPath = $env:PATH
+    $savedEnv = @{}
+    foreach ($k in $ExtraEnv.Keys) {
+        $savedEnv[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
+        [Environment]::SetEnvironmentVariable($k, $ExtraEnv[$k], 'Process')
+    }
+    if ($PrependPaths.Count -gt 0) {
+        $valid = @($PrependPaths | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) })
+        if ($valid.Count -gt 0) {
+            $env:PATH = (($valid -join ';') + ';' + $env:PATH)
+        }
+    }
     try {
         $ErrorActionPreference = 'Continue'
+        $global:LASTEXITCODE = 0
         $out = & $FilePath @Arguments 2>&1
-        return ($out | Select-Object -First 1 | Out-String).Trim()
+        $lines = @($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' })
+        if ($lines.Count -gt 0) {
+            return $lines[0]
+        }
+        return ''
     } catch {
         return ''
     } finally {
-        $ErrorActionPreference = $prev
+        $env:PATH = $prevPath
+        foreach ($k in $savedEnv.Keys) {
+            [Environment]::SetEnvironmentVariable($k, $savedEnv[$k], 'Process')
+        }
+        $ErrorActionPreference = $prevEap
     }
 }
 
@@ -172,6 +195,9 @@ function Test-OssCadSuiteDir {
     }
 
     $binDir = Join-Path $clean 'bin'
+    $libDir = Join-Path $clean 'lib'
+    $envPs1 = Join-Path $clean 'environment.ps1'
+    $sojDir = Join-Path $clean 'share\openFPGALoader'
     $yosys = Join-Path $binDir 'yosys.exe'
     $nextpnrH = Join-Path $binDir 'nextpnr-himbaechel.exe'
     $nextpnrG = Join-Path $binDir 'nextpnr-gowin.exe'
@@ -182,17 +208,50 @@ function Test-OssCadSuiteDir {
     $hasNextpnr = (Test-Path -LiteralPath $nextpnrH) -or (Test-Path -LiteralPath $nextpnrG)
     if (-not $hasNextpnr) { return $null }
 
-    $yosysVer = Invoke-NativeFirstLine -FilePath $yosys -Arguments @('-V')
-    if (-not $yosysVer) { $yosysVer = 'unknown' }
+    # Probe yosys.exe with OSS CAD Suite bin/lib on PATH and YOSYSHQ_ROOT set
+    # so MinGW/MSYS2 DLLs inside lib\ resolve cleanly (e.g. OSS CAD Suite 0.72+)
+    $probePaths = @($binDir)
+    if (Test-Path -LiteralPath $libDir -PathType Container) { $probePaths += $libDir }
+    $probeEnv = @{ YOSYSHQ_ROOT = $clean }
+    if (Test-Path -LiteralPath $sojDir -PathType Container) {
+        $probeEnv['OPENFPGALOADER_SOJ_DIR'] = $sojDir
+    }
+    $yosysVer = Invoke-NativeFirstLine -FilePath $yosys -Arguments @('-V') -PrependPaths $probePaths -ExtraEnv $probeEnv
+    $usedEnvPs1Fallback = $false
+
+    # Fallback: probe via isolated child PowerShell loading environment.ps1
+    # (prevents OSS CAD Suite's PYTHONHOME/PYTHONPATH from polluting this session)
+    if ((-not $yosysVer) -and (Test-Path -LiteralPath $envPs1)) {
+        $escapedEnvPs1 = $envPs1 -replace "'", "''"
+        $psExe = Get-Command 'powershell.exe' -ErrorAction SilentlyContinue
+        if ($psExe -and $psExe.Source) {
+            $yosysVer = Invoke-NativeFirstLine -FilePath $psExe.Source -Arguments @(
+                '-NoProfile',
+                '-ExecutionPolicy', 'Bypass',
+                '-Command', "& { . '$escapedEnvPs1'; yosys -V }"
+            )
+            if ($yosysVer) { $usedEnvPs1Fallback = $true }
+        }
+    }
+
+    if (-not $yosysVer) {
+        $lastCode = $global:LASTEXITCODE
+        $yosysVer = if ($lastCode -and $lastCode -ne 0) { "unknown (exit $lastCode)" } else { 'unknown' }
+    }
 
     return [PSCustomObject]@{
-        Root          = $clean
-        Bin           = $binDir
-        Lib           = (Join-Path $clean 'lib')
-        HasGowinPack  = (Test-Path -LiteralPath $gowinPack)
-        HasLoader     = (Test-Path -LiteralPath $loader)
-        YosysVersion  = $yosysVer
-        NextpnrTool   = if (Test-Path -LiteralPath $nextpnrH) { 'nextpnr-himbaechel.exe' } else { 'nextpnr-gowin.exe' }
+        Root               = $clean
+        Bin                = $binDir
+        Lib                = $libDir
+        EnvPs1             = $envPs1
+        HasEnvPs1          = (Test-Path -LiteralPath $envPs1)
+        SojDir             = $sojDir
+        HasSojDir          = (Test-Path -LiteralPath $sojDir -PathType Container)
+        HasGowinPack       = (Test-Path -LiteralPath $gowinPack)
+        HasLoader          = (Test-Path -LiteralPath $loader)
+        YosysVersion       = $yosysVer
+        UsedEnvPs1Fallback = $usedEnvPs1Fallback
+        NextpnrTool        = if (Test-Path -LiteralPath $nextpnrH) { 'nextpnr-himbaechel.exe' } else { 'nextpnr-gowin.exe' }
     }
 }
 
@@ -563,9 +622,20 @@ try {
 
     Write-Log OK "Selected OSS CAD Suite: $($selectedOss.Root)"
     Write-Log INFO "  Yosys: $($selectedOss.YosysVersion) | PnR: $($selectedOss.NextpnrTool) | gowin_pack: $($selectedOss.HasGowinPack) | openFPGALoader: $($selectedOss.HasLoader)"
+    if ($selectedOss.UsedEnvPs1Fallback) {
+        Write-Log INFO "  Verified Yosys via environment.ps1 ($($selectedOss.EnvPs1))"
+    }
     $env:OSS_CAD_SUITE_ROOT = $selectedOss.Root
     $env:OSS_CAD_SUITE_BIN = $selectedOss.Bin
-    $env:PATH = "$($selectedOss.Bin);$($selectedOss.Lib);$env:PATH"
+    $env:YOSYSHQ_ROOT = $selectedOss.Root
+    if ($selectedOss.HasSojDir) {
+        $env:OPENFPGALOADER_SOJ_DIR = $selectedOss.SojDir
+    }
+    $ossPathAdd = @($selectedOss.Bin)
+    if (Test-Path -LiteralPath $selectedOss.Lib -PathType Container) {
+        $ossPathAdd += $selectedOss.Lib
+    }
+    $env:PATH = "$env:PATH;$($ossPathAdd -join ';')"
 
     # --------------------------------------------------------------------------
     # [3/6] Node.js 22+, Git & GNU Make
@@ -619,6 +689,17 @@ try {
     # [4/6] Isolated Python 3 Virtualenv & LiteX Stack
     # --------------------------------------------------------------------------
     Write-Log STEP "=== [4/6] Setting up Python Virtualenv & LiteX Stack ==="
+
+    # Prevent OSS CAD Suite's bundled Python (if environment.ps1 was sourced earlier)
+    # from shadowing or breaking our isolated LiteX virtualenv.
+    if (Get-EnvValue 'PYTHONHOME') {
+        Write-Log INFO "Clearing PYTHONHOME for isolated LiteX venv"
+        Remove-Item Env:\PYTHONHOME -ErrorAction SilentlyContinue
+    }
+    if (Get-EnvValue 'PYTHONPATH') {
+        Write-Log INFO "Clearing PYTHONPATH for isolated LiteX venv"
+        Remove-Item Env:\PYTHONPATH -ErrorAction SilentlyContinue
+    }
 
     $pyInfo = Find-RealPython
     if (-not $pyInfo) {
@@ -717,20 +798,29 @@ try {
     Write-Log STEP "=== [6/6] Generating Environment Profiles & Running Verification ==="
 
     $makePathEntry = if ($makeDir) { $makeDir } else { '' }
-    $pathParts = @($venvScripts, $selectedOss.Bin)
+    # Order matters: keep LiteX venv\Scripts, RISC-V GCC, and Make BEFORE OSS CAD Suite
+    # so OSS CAD Suite's bundled python3.exe never shadows the LiteX virtualenv Python.
+    $pathParts = @($venvScripts, $riscvBin)
+    if ($makePathEntry) { $pathParts += $makePathEntry }
+    $pathParts += $selectedOss.Bin
     if (Test-Path -LiteralPath $selectedOss.Lib -PathType Container) {
         $pathParts += $selectedOss.Lib
     }
-    $pathParts += $riscvBin
-    if ($makePathEntry) { $pathParts += $makePathEntry }
     $pathPrefix = ($pathParts | Select-Object -Unique) -join ';'
+
+    $sojLinePs1 = if ($selectedOss.HasSojDir) { "`$env:OPENFPGALOADER_SOJ_DIR = `"$($selectedOss.SojDir)`"" } else { '# OPENFPGALOADER_SOJ_DIR not present' }
+    $sojLineCmd = if ($selectedOss.HasSojDir) { "set `"OPENFPGALOADER_SOJ_DIR=$($selectedOss.SojDir)`"" } else { 'REM OPENFPGALOADER_SOJ_DIR not present' }
 
     $envPs1 = Join-Path $ToolchainRoot 'env.ps1'
     $envPs1Content = @"
 # Auto-generated by SoC Studio scripts\install_windows.ps1
+Remove-Item Env:\PYTHONHOME -ErrorAction SilentlyContinue
+Remove-Item Env:\PYTHONPATH -ErrorAction SilentlyContinue
 `$env:ECS_TOOLCHAIN_ROOT = "$ToolchainRoot"
 `$env:OSS_CAD_SUITE_ROOT = "$($selectedOss.Root)"
 `$env:OSS_CAD_SUITE_BIN  = "$($selectedOss.Bin)"
+`$env:YOSYSHQ_ROOT       = "$($selectedOss.Root)"
+$sojLinePs1
 `$env:LITEX_PYTHON       = "$venvPython"
 `$env:LITEX_VENV_BIN     = "$venvScripts"
 `$env:PYTHONUTF8         = "1"
@@ -743,9 +833,13 @@ try {
     $envCmdContent = @"
 @echo off
 REM Auto-generated by SoC Studio scripts\install_windows.ps1
+set "PYTHONHOME="
+set "PYTHONPATH="
 set "ECS_TOOLCHAIN_ROOT=$ToolchainRoot"
 set "OSS_CAD_SUITE_ROOT=$($selectedOss.Root)"
 set "OSS_CAD_SUITE_BIN=$($selectedOss.Bin)"
+set "YOSYSHQ_ROOT=$($selectedOss.Root)"
+$sojLineCmd
 set "LITEX_PYTHON=$venvPython"
 set "LITEX_VENV_BIN=$venvScripts"
 set "PYTHONUTF8=1"
@@ -765,6 +859,10 @@ set "PATH=$pathPrefix;%PATH%"
             [Environment]::SetEnvironmentVariable('ECS_TOOLCHAIN_ROOT', $ToolchainRoot, 'User')
             [Environment]::SetEnvironmentVariable('OSS_CAD_SUITE_ROOT', $selectedOss.Root, 'User')
             [Environment]::SetEnvironmentVariable('OSS_CAD_SUITE_BIN', $selectedOss.Bin, 'User')
+            [Environment]::SetEnvironmentVariable('YOSYSHQ_ROOT', $selectedOss.Root, 'User')
+            if ($selectedOss.HasSojDir) {
+                [Environment]::SetEnvironmentVariable('OPENFPGALOADER_SOJ_DIR', $selectedOss.SojDir, 'User')
+            }
             [Environment]::SetEnvironmentVariable('LITEX_PYTHON', $venvPython, 'User')
             [Environment]::SetEnvironmentVariable('LITEX_VENV_BIN', $venvScripts, 'User')
             [Environment]::SetEnvironmentVariable('PYTHONUTF8', '1', 'User')

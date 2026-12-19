@@ -68,52 +68,75 @@ function isWindowsAppsStub(filePath: string): boolean {
 
 function buildToolchainEnv(): NodeJS.ProcessEnv {
   const home = os.homedir();
-  const ossRoot = process.env.OSS_CAD_SUITE_ROOT;
+  const ossRootEnv =
+    process.env.OSS_CAD_SUITE_ROOT ||
+    (process.env.OSS_CAD_SUITE_BIN ? path.dirname(process.env.OSS_CAD_SUITE_BIN) : undefined);
+
+  const winOssRoots = [
+    ossRootEnv,
+    path.join(home, '.ecs-toolchain', 'oss-cad-suite'),
+    path.join(home, 'oss-cad-suite'),
+    'C:\\oss-cad-suite',
+    'C:\\tools\\oss-cad-suite',
+    'C:\\FPGA\\oss-cad-suite',
+    'D:\\oss-cad-suite',
+    'D:\\tools\\oss-cad-suite',
+  ].filter((p): p is string => Boolean(p));
+
+  const detectedWinOssRoot = IS_WINDOWS
+    ? winOssRoots.find((dir) => fs.existsSync(path.join(dir, 'bin', 'yosys.exe')))
+    : undefined;
+
   const candidatePaths: Array<string | undefined> = IS_WINDOWS
     ? [
+        // Keep LiteX virtualenv, RISC-V GCC, and Make ahead of OSS CAD Suite
+        // so OSS CAD Suite's bundled python3.exe never shadows the LiteX venv.
         process.env.LITEX_VENV_BIN,
-        process.env.OSS_CAD_SUITE_BIN,
-        ossRoot ? path.join(ossRoot, 'bin') : undefined,
-        ossRoot ? path.join(ossRoot, 'lib') : undefined,
         path.join(home, '.ecs-toolchain', 'venv', 'Scripts'),
-        path.join(home, '.ecs-toolchain', 'oss-cad-suite', 'bin'),
-        path.join(home, '.ecs-toolchain', 'oss-cad-suite', 'lib'),
         path.join(home, '.ecs-toolchain', 'riscv-gcc', 'bin'),
-        path.join(home, 'oss-cad-suite', 'bin'),
-        path.join(home, 'oss-cad-suite', 'lib'),
-        'C:\\oss-cad-suite\\bin',
-        'C:\\oss-cad-suite\\lib',
-        'C:\\tools\\oss-cad-suite\\bin',
-        'C:\\tools\\oss-cad-suite\\lib',
-        'C:\\FPGA\\oss-cad-suite\\bin',
-        'C:\\FPGA\\oss-cad-suite\\lib',
-        'D:\\oss-cad-suite\\bin',
-        'D:\\oss-cad-suite\\lib',
-        'D:\\tools\\oss-cad-suite\\bin',
-        'D:\\tools\\oss-cad-suite\\lib',
         'C:\\Program Files (x86)\\GnuWin32\\bin',
         'C:\\Program Files\\Git\\usr\\bin',
+        process.env.OSS_CAD_SUITE_BIN,
+        detectedWinOssRoot ? path.join(detectedWinOssRoot, 'bin') : undefined,
+        detectedWinOssRoot ? path.join(detectedWinOssRoot, 'lib') : undefined,
+        ...winOssRoots.flatMap((dir) => [path.join(dir, 'bin'), path.join(dir, 'lib')]),
       ]
     : [
         process.env.LITEX_VENV_BIN,
-        process.env.OSS_CAD_SUITE_BIN,
-        ossRoot ? path.join(ossRoot, 'bin') : undefined,
         path.join(home, '.ecs-toolchain', 'venv', 'bin'),
-        path.join(home, '.ecs-toolchain', 'oss-cad-suite', 'bin'),
         path.join(home, '.ecs-toolchain', 'riscv-gcc', 'bin'),
+        process.env.OSS_CAD_SUITE_BIN,
+        ossRootEnv ? path.join(ossRootEnv, 'bin') : undefined,
+        path.join(home, '.ecs-toolchain', 'oss-cad-suite', 'bin'),
         path.join(home, 'oss-cad-suite', 'bin'),
         '/opt/ecs-toolchain/venv/bin',
         '/opt/ecs-toolchain/oss-cad-suite/bin',
         '/opt/ecs-toolchain/riscv-gcc/bin',
       ];
 
-  const extraPaths = candidatePaths.filter((p): p is string => Boolean(p && fs.existsSync(p)));
+  const extraPaths = Array.from(
+    new Set(candidatePaths.filter((p): p is string => Boolean(p && fs.existsSync(p)))),
+  );
   const mergedPath = [...extraPaths, process.env.PATH ?? ''].filter(Boolean).join(path.delimiter);
-  return {
+  const env: NodeJS.ProcessEnv = {
     ...process.env,
     PATH: mergedPath,
     ...(IS_WINDOWS && !process.env.PYTHONUTF8 ? { PYTHONUTF8: '1' } : {}),
   };
+
+  if (IS_WINDOWS) {
+    // Avoid OSS CAD Suite's PYTHONHOME/PYTHONPATH breaking the isolated LiteX venv
+    delete env.PYTHONHOME;
+    delete env.PYTHONPATH;
+    if (detectedWinOssRoot) {
+      env.YOSYSHQ_ROOT = env.YOSYSHQ_ROOT || detectedWinOssRoot;
+      const sojDir = path.join(detectedWinOssRoot, 'share', 'openFPGALoader');
+      if (fs.existsSync(sojDir)) {
+        env.OPENFPGALOADER_SOJ_DIR = env.OPENFPGALOADER_SOJ_DIR || sojDir;
+      }
+    }
+  }
+  return env;
 }
 
 function resolveExecutable(candidates: string[]): string {
