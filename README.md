@@ -28,6 +28,9 @@
 <p align="center">
   <img src="./docs/soc_studio_code_view.jpg" alt="SoC Studio Code View" width="100%" />
 </p>
+<p align="center">
+  <img src="./docs/soc_studio_firmware_view.png" alt="SoC Studio Firmware SDK View" width="100%" />
+</p>
 
 ## Features
 
@@ -38,6 +41,7 @@
   - `target_tang_nano_9k.py` (`SoCCore` + `GW1NPLL` + peripherals)
   - `tang_nano_9k.cst` (Gowin physical pin constraints)
   - `generated/csr.h` & `generated/csr.json`
+- **Firmware SDK View (`Firmware` Mode):** Embedded bare-metal C/assembly sub-project (`firmware/`) inside each SoC project with a file explorer, syntax-highlighted editor, real-time C linting, symbol Outline (functions, macros, variables), `soc_config.h` / `generated/csr.h` header sync, `riscv-none-elf-gcc` build pipeline, and UART upload via `litex_term`.
 - **Real Toolchain Integration & Diagnostics:** Checks and runs `litex`, `yosys`, `nextpnr-himbaechel`/`nextpnr-gowin`, `openFPGALoader`, and RISC-V GCC directly with strict argument-array execution (`execFile` / `Command::new`) and zero simulated fallbacks.
 - **Persistent SQLite Storage:** Stores projects, schematic blocks, nets, pin mappings, build jobs, and logs in SQLite (WAL mode + `PRAGMA foreign_keys = ON`).
 
@@ -56,7 +60,8 @@
 │   └── check_deps_windows.ps1       # Native Windows dependency & LiteX verification script
 ├── docs/
 │   ├── soc_studio_screenshot.jpg    # Design workbench screenshot
-│   └── soc_studio_code_view.jpg     # Code view screenshot
+│   ├── soc_studio_code_view.jpg     # Code view screenshot
+│   └── soc_studio_firmware_view.png # Firmware SDK view screenshot
 └── SoC_Studio_Colab_Runtime.ipynb   # Google Colab runtime notebook with ngrok hosting
 ```
 

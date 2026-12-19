@@ -570,6 +570,26 @@ async function startServer() {
     next();
   });
 
+  // 0. Health check
+  app.get('/api/health', (_req, res) => {
+    let dbOk = false;
+    try {
+      const row = getDb().prepare('SELECT 1 AS ok').get() as { ok?: number } | undefined;
+      dbOk = row?.ok === 1;
+    } catch {
+      dbOk = false;
+    }
+
+    const payload = {
+      status: dbOk ? 'ok' : 'degraded',
+      service: 'soc-studio',
+      database: dbOk ? 'ok' : 'error',
+      uptimeSeconds: Math.floor(process.uptime()),
+      timestamp: new Date().toISOString(),
+    };
+    res.status(dbOk ? 200 : 503).json(payload);
+  });
+
   // 1. System dependency check
   app.get('/api/system/check-deps', async (_req, res) => {
     try {
