@@ -929,15 +929,63 @@ async function startServer() {
 
         try {
           const scriptPath = resolveSafeWorkspacePath(projectDir, 'target_tang_nano_9k.py');
+          const buildArgs = [scriptPath, '--toolchain', 'apicula', '--build'];
+          let shortBuildDir: string | null = null;
+
+          if (IS_WINDOWS) {
+            // Avoid Windows MAX_PATH (260 chars) in Meson + riscv-none-elf-gcc (cc1.exe)
+            // when building pythondata_software_picolibc from a deep repo folder.
+            const homeDriveRoot = path.parse(os.homedir()).root;
+            const candidates = [
+              path.join(homeDriveRoot, 'ecs_b', `p${id}`),
+              path.join(os.homedir(), '.eb', `p${id}`),
+            ];
+            for (const dir of candidates) {
+              try {
+                fs.mkdirSync(dir, { recursive: true });
+                shortBuildDir = dir;
+                break;
+              } catch {
+                // try fallback
+              }
+            }
+            if (shortBuildDir) {
+              buildArgs.push('--output-dir', shortBuildDir);
+              pushLog('info', `[Windows] Using short LiteX build dir to avoid MAX_PATH (260): ${shortBuildDir}`);
+            }
+          }
+
           pushPhase('Starting LiteX + Apicula synthesis...');
-          pushLog('info', `$ ${pythonBin} ${path.basename(scriptPath)} --toolchain apicula --build`);
+          pushLog('info', `$ ${pythonBin} ${buildArgs.slice(0).map((a) => (a === scriptPath ? path.basename(a) : a)).join(' ')}`);
           const exitCode = await runStreamingCommand(
             pythonBin,
-            [scriptPath, '--toolchain', 'apicula', '--build'],
+            buildArgs,
             projectDir,
             600_000,
           );
           if (exitCode === 0) {
+            if (shortBuildDir) {
+              const destBuildDir = resolveSafeWorkspacePath(projectDir, 'build', 'sipeed_tang_nano_9k');
+              fs.mkdirSync(destBuildDir, { recursive: true });
+              const syncSubdirs = [
+                'gateware',
+                path.join('software', 'include'),
+                path.join('software', 'bios'),
+              ];
+              for (const rel of syncSubdirs) {
+                const srcSub = path.join(shortBuildDir, rel);
+                const dstSub = path.join(destBuildDir, rel);
+                if (fs.existsSync(srcSub)) {
+                  fs.mkdirSync(path.dirname(dstSub), { recursive: true });
+                  fs.cpSync(srcSub, dstSub, { recursive: true, force: true });
+                }
+              }
+              const srcCsrCsv = path.join(shortBuildDir, 'csr.csv');
+              if (fs.existsSync(srcCsrCsv)) {
+                fs.copyFileSync(srcCsrCsv, path.join(destBuildDir, 'csr.csv'));
+              }
+              pushLog('info', `[Workspace] Synced gateware, include, and BIOS outputs into .workspace/${canvas.project.slug}/build/sipeed_tang_nano_9k/`);
+            }
             pushLog('success', 'Real LiteX + Yosys + nextpnr bitstream synthesis succeeded.');
             const jobId = recordBuildJob(id, mode, 'succeeded', false, logs);
             finish(200, { jobId, mode, simulated: false, status: 'succeeded', generatedFiles: files });
