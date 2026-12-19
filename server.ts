@@ -40,37 +40,99 @@ const ALLOWED_ORIGINS = new Set<string>([
   ...(process.env.APP_URL ? [process.env.APP_URL.replace(/\/$/, '')] : []),
 ]);
 
+const IS_WINDOWS = process.platform === 'win32';
+
+function getPythonCandidates(): string[] {
+  const home = os.homedir();
+  if (IS_WINDOWS) {
+    return [
+      process.env.LITEX_PYTHON ?? '',
+      path.join(home, '.ecs-toolchain', 'venv', 'Scripts', 'python.exe'),
+      'python.exe',
+      'python3.exe',
+      'python',
+      'python3',
+    ].filter(Boolean);
+  }
+  return [
+    process.env.LITEX_PYTHON ?? '',
+    path.join(home, '.ecs-toolchain', 'venv', 'bin', 'python3'),
+    '/opt/ecs-toolchain/venv/bin/python3',
+    'python3',
+  ].filter(Boolean);
+}
+
+function isWindowsAppsStub(filePath: string): boolean {
+  return IS_WINDOWS && filePath.toLowerCase().includes('\\microsoft\\windowsapps\\');
+}
+
 function buildToolchainEnv(): NodeJS.ProcessEnv {
   const home = os.homedir();
-  const extraPaths = [
-    process.env.LITEX_VENV_BIN,
-    path.join(home, '.ecs-toolchain', 'venv', 'bin'),
-    path.join(home, '.ecs-toolchain', 'oss-cad-suite', 'bin'),
-    path.join(home, '.ecs-toolchain', 'riscv-gcc', 'bin'),
-    path.join(home, 'oss-cad-suite', 'bin'),
-    '/opt/ecs-toolchain/venv/bin',
-    '/opt/ecs-toolchain/oss-cad-suite/bin',
-    '/opt/ecs-toolchain/riscv-gcc/bin',
-  ].filter((p): p is string => Boolean(p && fs.existsSync(p)));
+  const ossRoot = process.env.OSS_CAD_SUITE_ROOT;
+  const candidatePaths: Array<string | undefined> = IS_WINDOWS
+    ? [
+        process.env.LITEX_VENV_BIN,
+        process.env.OSS_CAD_SUITE_BIN,
+        ossRoot ? path.join(ossRoot, 'bin') : undefined,
+        ossRoot ? path.join(ossRoot, 'lib') : undefined,
+        path.join(home, '.ecs-toolchain', 'venv', 'Scripts'),
+        path.join(home, '.ecs-toolchain', 'oss-cad-suite', 'bin'),
+        path.join(home, '.ecs-toolchain', 'oss-cad-suite', 'lib'),
+        path.join(home, '.ecs-toolchain', 'riscv-gcc', 'bin'),
+        path.join(home, 'oss-cad-suite', 'bin'),
+        path.join(home, 'oss-cad-suite', 'lib'),
+        'C:\\oss-cad-suite\\bin',
+        'C:\\oss-cad-suite\\lib',
+        'C:\\tools\\oss-cad-suite\\bin',
+        'C:\\tools\\oss-cad-suite\\lib',
+        'C:\\FPGA\\oss-cad-suite\\bin',
+        'C:\\FPGA\\oss-cad-suite\\lib',
+        'D:\\oss-cad-suite\\bin',
+        'D:\\oss-cad-suite\\lib',
+        'D:\\tools\\oss-cad-suite\\bin',
+        'D:\\tools\\oss-cad-suite\\lib',
+        'C:\\Program Files (x86)\\GnuWin32\\bin',
+        'C:\\Program Files\\Git\\usr\\bin',
+      ]
+    : [
+        process.env.LITEX_VENV_BIN,
+        process.env.OSS_CAD_SUITE_BIN,
+        ossRoot ? path.join(ossRoot, 'bin') : undefined,
+        path.join(home, '.ecs-toolchain', 'venv', 'bin'),
+        path.join(home, '.ecs-toolchain', 'oss-cad-suite', 'bin'),
+        path.join(home, '.ecs-toolchain', 'riscv-gcc', 'bin'),
+        path.join(home, 'oss-cad-suite', 'bin'),
+        '/opt/ecs-toolchain/venv/bin',
+        '/opt/ecs-toolchain/oss-cad-suite/bin',
+        '/opt/ecs-toolchain/riscv-gcc/bin',
+      ];
 
+  const extraPaths = candidatePaths.filter((p): p is string => Boolean(p && fs.existsSync(p)));
   const mergedPath = [...extraPaths, process.env.PATH ?? ''].filter(Boolean).join(path.delimiter);
   return {
     ...process.env,
     PATH: mergedPath,
+    ...(IS_WINDOWS && !process.env.PYTHONUTF8 ? { PYTHONUTF8: '1' } : {}),
   };
 }
 
 function resolveExecutable(candidates: string[]): string {
   const env = buildToolchainEnv();
   const pathDirs = (env.PATH ?? '').split(path.delimiter).filter(Boolean);
+  const winExts = IS_WINDOWS ? ['', '.exe', '.cmd', '.bat'] : [''];
+
   for (const candidate of candidates) {
-    if (path.isAbsolute(candidate) && fs.existsSync(candidate)) {
+    if (path.isAbsolute(candidate) && fs.existsSync(candidate) && !isWindowsAppsStub(candidate)) {
       return candidate;
     }
+    const hasExt = path.extname(candidate) !== '';
+    const suffixes = hasExt ? [''] : winExts;
     for (const dir of pathDirs) {
-      const full = path.join(dir, candidate);
-      if (fs.existsSync(full)) {
-        return full;
+      for (const ext of suffixes) {
+        const full = path.join(dir, candidate + ext);
+        if (fs.existsSync(full) && !isWindowsAppsStub(full)) {
+          return full;
+        }
       }
     }
   }
@@ -106,13 +168,7 @@ async function checkCommand(
 }
 
 async function runDependencyChecks(): Promise<DepCheckReport> {
-  const home = os.homedir();
-  const pythonCandidates = [
-    process.env.LITEX_PYTHON ?? '',
-    path.join(home, '.ecs-toolchain', 'venv', 'bin', 'python3'),
-    '/opt/ecs-toolchain/venv/bin/python3',
-    'python3',
-  ].filter(Boolean);
+  const pythonCandidates = getPythonCandidates();
 
   const specs: Array<{
     id: string;
@@ -440,7 +496,8 @@ async function startServer() {
       res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
       res.setHeader('X-Content-Type-Options', 'nosniff');
 
-      const tarProc = spawn('tar', ['-czf', '-', '-C', realRoot, safeSlug], {
+      const tarBin = resolveExecutable(['tar']);
+      const tarProc = spawn(tarBin, ['-czf', '-', '-C', realRoot, safeSlug], {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       res.on('close', () => {
@@ -708,13 +765,7 @@ async function startServer() {
       const deps = await runDependencyChecks();
       const depMap = Object.fromEntries(deps.items.map((d) => [d.id, d]));
       const env = buildToolchainEnv();
-      const home = os.homedir();
-      const pythonBin = resolveExecutable([
-        process.env.LITEX_PYTHON ?? '',
-        path.join(home, '.ecs-toolchain', 'venv', 'bin', 'python3'),
-        '/opt/ecs-toolchain/venv/bin/python3',
-        'python3',
-      ].filter(Boolean));
+      const pythonBin = resolveExecutable(getPythonCandidates());
 
       if (mode === 'build_soc') {
         const missing = ['litex', 'yosys', 'nextpnr-gowin', 'riscv-gcc'].filter(
@@ -727,7 +778,9 @@ async function startServer() {
           );
           pushLog(
             'warn',
-            'Run scripts/install_full_stack_colab.sh (or SoC_Studio_Colab_Runtime.ipynb) and verify in Settings -> Re-Check Toolchain.',
+            IS_WINDOWS
+              ? 'Run scripts\\install_windows.ps1 (native Windows, no WSL) and verify in Settings -> Re-Check Toolchain.'
+              : 'Run scripts/install_full_stack_colab.sh (or SoC_Studio_Colab_Runtime.ipynb) and verify in Settings -> Re-Check Toolchain.',
           );
           const jobId = recordBuildJob(id, mode, 'failed', false, logs);
           finish(422, {

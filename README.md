@@ -51,7 +51,9 @@
 ├── scripts/
 │   ├── install_full_stack_colab.sh  # Full-stack installer (LiteX, OSS CAD Suite, RISC-V GCC)
 │   ├── install_deps_ubuntu.sh       # Ubuntu / Debian / WSL2 setup script
-│   └── check_deps.sh                # Post-install dependency & LiteX verification script
+│   ├── check_deps.sh                # Post-install dependency & LiteX verification script
+│   ├── install_windows.ps1          # Native Windows installer (no WSL, auto-detect OSS CAD Suite)
+│   └── check_deps_windows.ps1       # Native Windows dependency & LiteX verification script
 ├── docs/
 │   ├── soc_studio_screenshot.jpg    # Design workbench screenshot
 │   └── soc_studio_code_view.jpg     # Code view screenshot
@@ -75,6 +77,21 @@ Open `http://localhost:3000`. Configure `.env` from `.env.example` as needed.
 chmod +x scripts/install_full_stack_colab.sh scripts/check_deps.sh
 ./scripts/install_full_stack_colab.sh
 ./scripts/check_deps.sh --strict
+```
+
+### Windows (Native, Without WSL)
+
+Run the PowerShell installer directly on Windows 10/11 (x64) without WSL. It auto-detects any existing `oss-cad-suite` installation and lets you reuse it, enter a custom path, or download a fresh release, with full logging saved to `%USERPROFILE%\.ecs-toolchain\install_windows.log`.
+
+```powershell
+# Interactive (auto-detects existing oss-cad-suite or offers fresh install)
+powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1
+
+# Explicitly reuse an existing oss-cad-suite folder
+powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1 -OssCadSuitePath "C:\oss-cad-suite"
+
+# Run strict verification separately
+powershell -ExecutionPolicy Bypass -File .\scripts\check_deps_windows.ps1 -Strict
 ```
 
 ### Google Colab Hosting
