@@ -316,6 +316,57 @@ export default function App() {
     }
   };
 
+  const handleDownloadArtifact = async (kind: 'bitstream' | 'bundle') => {
+    const endpoint =
+      kind === 'bitstream'
+        ? `/api/projects/${activeProject.id}/download/bitstream`
+        : `/api/projects/${activeProject.id}/download/bundle`;
+    const fallbackName =
+      kind === 'bitstream'
+        ? `${activeProject.slug}_tang_nano_9k.fs`
+        : `${activeProject.slug}_build.tar.gz`;
+
+    setBottomTab('terminal');
+    setStatusMessage(
+      kind === 'bitstream' ? 'Preparing bitstream (.fs) download...' : 'Archiving build results (.tar.gz)...',
+    );
+    try {
+      const res = await fetch(endpoint);
+      if (!res.ok) {
+        const errPayload = (await res.json().catch(() => null)) as { error?: string } | null;
+        const msg = errPayload?.error ?? `Download failed (HTTP ${res.status})`;
+        appendLog('stderr', msg);
+        setStatusMessage(
+          kind === 'bitstream'
+            ? 'Bitstream not found — run Build SoC first'
+            : 'Build archive unavailable — see Terminal',
+        );
+        return;
+      }
+      const disp = res.headers.get('content-disposition') ?? '';
+      const match = /filename="([^"]+)"/i.exec(disp);
+      const filename = match?.[1] ?? fallbackName;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+      appendLog('success', `Downloaded ${filename} (${blob.size.toLocaleString()} B).`);
+      if (kind === 'bitstream') {
+        appendLog('info', `Flash locally: openFPGALoader -b tangnano9k ${filename}`);
+      }
+      setStatusMessage(`Downloaded ${filename}`);
+    } catch (err) {
+      appendLog('stderr', `Download failed: ${(err as Error).message}`);
+      setStatusMessage('Download failed — see Terminal');
+    }
+  };
+
   const handleAddBlock = (item: LibraryCatalogItem, dropX?: number, dropY?: number) => {
     const count = blocks.filter((b) => b.blockType === item.blockType).length + 1;
     const newId = `blk_${item.blockType}_${Date.now().toString(36).slice(-4)}`;
@@ -741,6 +792,8 @@ export default function App() {
           }}
           onTabChange={handleTabChange}
           onBuildAction={(mode) => void handleBuildAction(mode)}
+          onDownloadBitstream={() => void handleDownloadArtifact('bitstream')}
+          onDownloadBundle={() => void handleDownloadArtifact('bundle')}
           onSave={() => void handleSaveCanvas(false)}
           onOpenSettings={() => setSettingsOpen(true)}
         />

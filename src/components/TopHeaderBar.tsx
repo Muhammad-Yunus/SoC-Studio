@@ -3,8 +3,10 @@ import {
   ChevronDown,
   Code2,
   Cpu,
+  Download,
   FileCode2,
   Hammer,
+  Package,
   Pencil,
   Plus,
   Save,
@@ -28,6 +30,8 @@ interface TopHeaderBarProps {
   onSelectBoard: (boardId: string) => void;
   onTabChange: (tab: 'design' | 'code') => void;
   onBuildAction: (mode: 'build_soc' | 'flash_jtag' | 'generate_script') => void;
+  onDownloadBitstream: () => void;
+  onDownloadBundle: () => void;
   onSave: () => void;
   onOpenSettings: () => void;
 }
@@ -45,6 +49,8 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
   onSelectBoard,
   onTabChange,
   onBuildAction,
+  onDownloadBitstream,
+  onDownloadBundle,
   onSave,
   onOpenSettings,
 }) => {
@@ -250,7 +256,7 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
           </button>
 
           {buildMenuOpen && (
-            <div className="absolute right-0 top-[34px] w-[204px] bg-white border border-[#D8DCE3] rounded-[4px] shadow-xl py-1 z-50">
+            <div className="absolute right-0 top-[34px] w-[234px] bg-white border border-[#D8DCE3] rounded-[4px] shadow-xl py-1 z-50">
               <button
                 type="button"
                 onClick={() => {
@@ -259,7 +265,7 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
                 }}
                 className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
               >
-                <Hammer className="w-3.5 h-3.5 text-slate-600" />
+                <Hammer className="w-3.5 h-3.5 text-slate-600 shrink-0" />
                 <span>Build SoC</span>
               </button>
               <button
@@ -270,7 +276,7 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
                 }}
                 className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
               >
-                <Cpu className="w-3.5 h-3.5 text-slate-600" />
+                <Cpu className="w-3.5 h-3.5 text-slate-600 shrink-0" />
                 <span>Flash via JTAG</span>
               </button>
               <button
@@ -281,8 +287,31 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
                 }}
                 className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
               >
-                <FileCode2 className="w-3.5 h-3.5 text-slate-600" />
+                <FileCode2 className="w-3.5 h-3.5 text-slate-600 shrink-0" />
                 <span>Generate Python Script</span>
+              </button>
+              <div className="my-1 border-t border-slate-100" />
+              <button
+                type="button"
+                onClick={() => {
+                  setBuildMenuOpen(false);
+                  onDownloadBitstream();
+                }}
+                className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+              >
+                <Download className="w-3.5 h-3.5 text-[#C43E3E] shrink-0" />
+                <span>Download Bitstream (.fs)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setBuildMenuOpen(false);
+                  onDownloadBundle();
+                }}
+                className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+              >
+                <Package className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                <span>Download Build (.tar.gz)</span>
               </button>
             </div>
           )}

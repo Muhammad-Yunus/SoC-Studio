@@ -361,6 +361,118 @@ async function startServer() {
     });
   });
 
+  // 4b. Download compiled Gowin bitstream (.fs) for local openFPGALoader flashing
+  app.get('/api/projects/:id/download/bitstream', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid project ID' });
+        return;
+      }
+      const project = getProjectById(id);
+      if (!project) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      const workspaceRoot = getWorkspaceRoot();
+      const safeSlug = sanitizeIdentifier(project.slug, 'project');
+      const bitstreamPath = resolveSafeWorkspacePath(
+        workspaceRoot,
+        safeSlug,
+        'build',
+        'sipeed_tang_nano_9k',
+        'gateware',
+        'sipeed_tang_nano_9k.fs',
+      );
+      if (!fs.existsSync(bitstreamPath)) {
+        res.status(404).json({
+          error: "Bitstream (.fs) not found. Run 'Build SoC' first to synthesize the bitstream.",
+        });
+        return;
+      }
+      const realRoot = fs.realpathSync(workspaceRoot);
+      const realBit = fs.realpathSync(bitstreamPath);
+      if (!realBit.startsWith(realRoot + path.sep) || !fs.statSync(realBit).isFile()) {
+        res.status(403).json({ error: 'Access denied' });
+        return;
+      }
+      const downloadName = `${safeSlug}_tang_nano_9k.fs`;
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.sendFile(realBit);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // 4c. Download full build output archive (.tar.gz) including scripts, CSR, BIOS, and gateware
+  app.get('/api/projects/:id/download/bundle', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid project ID' });
+        return;
+      }
+      const project = getProjectById(id);
+      if (!project) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      const workspaceRoot = getWorkspaceRoot();
+      const safeSlug = sanitizeIdentifier(project.slug, 'project');
+      const projectDir = resolveSafeWorkspacePath(workspaceRoot, safeSlug);
+      if (!fs.existsSync(projectDir)) {
+        res.status(404).json({
+          error: "Build workspace not found. Run 'Build SoC' or 'Generate Python Script' first.",
+        });
+        return;
+      }
+      const realRoot = fs.realpathSync(workspaceRoot);
+      const realDir = fs.realpathSync(projectDir);
+      if (realDir !== path.join(realRoot, safeSlug) || !fs.statSync(realDir).isDirectory()) {
+        res.status(403).json({ error: 'Access denied' });
+        return;
+      }
+
+      const downloadName = `${safeSlug}_build.tar.gz`;
+      res.setHeader('Content-Type', 'application/gzip');
+      res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+
+      const tarProc = spawn('tar', ['-czf', '-', '-C', realRoot, safeSlug], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      res.on('close', () => {
+        if (!res.writableEnded && !tarProc.killed) {
+          try {
+            tarProc.kill('SIGTERM');
+          } catch {
+            // ignore kill errors
+          }
+        }
+      });
+
+      tarProc.stdout.pipe(res);
+      tarProc.on('error', (err) => {
+        if (!res.headersSent) {
+          res.status(500).json({ error: `Archive failed: ${err.message}` });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      });
+      tarProc.on('close', (code) => {
+        if (code !== 0 && !res.writableEnded) {
+          res.end();
+        }
+      });
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(500).json({ error: (err as Error).message });
+      }
+    }
+  });
+
   // 5. Generate LiteX Python + Gowin CST + CSR artifacts
   app.post('/api/projects/:id/generate', (req, res) => {
     try {
