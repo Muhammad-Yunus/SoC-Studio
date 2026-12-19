@@ -29,7 +29,11 @@ import {
   extractSoCParams,
   generateDefaultFirmwareFiles,
   generateFallbackCsrHeader,
+  generateFallbackMemHeader,
+  generateFallbackSocHeader,
   generateLinkerScript,
+  generateLitexCommonHeader,
+  generateLitexSystemHeader,
   generateSocConfigHeader,
   parseGccDiagnostics,
   parseSizeOutput,
@@ -484,50 +488,133 @@ function writeFirmwareFilesToDisk(slug: string, files: FirmwareFile[]): string {
   return fwDir;
 }
 
-function findRealLitexCsrHeader(projectId: number, slug: string): { path: string; content: string } | null {
+function findRealLitexGeneratedHeaders(
+  projectId: number,
+  slug: string,
+): { dir: string; headers: Record<string, string> } | null {
   const safeSlug = sanitizeIdentifier(slug, 'project');
   const projectDir = resolveSafeWorkspacePath(getWorkspaceRoot(), safeSlug);
   const candidates = [
-    path.join(projectDir, 'build', 'sipeed_tang_nano_9k', 'software', 'include', 'generated', 'csr.h'),
+    path.join(projectDir, 'build', 'sipeed_tang_nano_9k', 'software', 'include', 'generated'),
   ];
   if (IS_WINDOWS) {
     const homeDriveRoot = path.parse(os.homedir()).root;
     candidates.push(
-      path.join(homeDriveRoot, 'ecs_b', `p${projectId}`, 'software', 'include', 'generated', 'csr.h'),
-      path.join(os.homedir(), '.eb', `p${projectId}`, 'software', 'include', 'generated', 'csr.h'),
+      path.join(homeDriveRoot, 'ecs_b', `p${projectId}`, 'software', 'include', 'generated'),
+      path.join(os.homedir(), '.eb', `p${projectId}`, 'software', 'include', 'generated'),
     );
   }
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      try {
-        return { path: candidate, content: fs.readFileSync(candidate, 'utf8') };
-      } catch {
-        // ignore read failure
+  for (const dir of candidates) {
+    const csrPath = path.join(dir, 'csr.h');
+    if (!fs.existsSync(csrPath)) continue;
+    try {
+      const headers: Record<string, string> = {};
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isFile() || !/^[a-zA-Z0-9._-]+\.h$/.test(entry.name)) continue;
+        headers[entry.name] = fs.readFileSync(path.join(dir, entry.name), 'utf8');
       }
+      if (headers['csr.h']) {
+        return { dir, headers };
+      }
+    } catch {
+      // ignore read failure
     }
   }
   return null;
 }
 
+function buildSyncedSupportHeaders(
+  params: ReturnType<typeof extractSoCParams>,
+  realGenerated: { dir: string; headers: Record<string, string> } | null,
+): FirmwareFile[] {
+  const realHeaders = realGenerated?.headers ?? null;
+  const files: FirmwareFile[] = [
+    {
+      path: 'include/soc_config.h',
+      language: 'header',
+      content: generateSocConfigHeader(params),
+      readonly: true,
+    },
+    {
+      path: 'include/system.h',
+      language: 'header',
+      content: generateLitexSystemHeader(),
+      readonly: true,
+    },
+    {
+      path: 'include/hw/common.h',
+      language: 'header',
+      content: generateLitexCommonHeader(),
+      readonly: true,
+    },
+    {
+      path: 'include/generated/soc.h',
+      language: 'header',
+      content: realHeaders?.['soc.h'] ?? generateFallbackSocHeader(params),
+      readonly: true,
+    },
+    {
+      path: 'include/generated/mem.h',
+      language: 'header',
+      content: realHeaders?.['mem.h'] ?? generateFallbackMemHeader(params),
+      readonly: true,
+    },
+    {
+      path: 'include/generated/csr.h',
+      language: 'header',
+      content: realHeaders?.['csr.h'] ?? generateFallbackCsrHeader(params),
+      readonly: true,
+    },
+  ];
+  if (realHeaders) {
+    for (const [name, content] of Object.entries(realHeaders)) {
+      if (name === 'csr.h' || name === 'soc.h' || name === 'mem.h') continue;
+      if (!/^[a-zA-Z0-9._-]+\.h$/.test(name)) continue;
+      files.push({
+        path: `include/generated/${name}`,
+        language: 'header',
+        content,
+        readonly: true,
+      });
+    }
+  }
+  return files;
+}
+
 function ensureFirmwareSeeded(projectId: number): { files: FirmwareFile[]; usingRealCsr: boolean; fwDir: string } | null {
   const canvas = getProjectCanvas(projectId);
   if (!canvas) return null;
-  const realCsr = findRealLitexCsrHeader(projectId, canvas.project.slug);
+  const realGenerated = findRealLitexGeneratedHeaders(projectId, canvas.project.slug);
   let files = listFirmwareFiles(projectId);
   if (files.length === 0) {
     const defaults = generateDefaultFirmwareFiles(
       canvas.project,
       canvas.blocks,
       canvas.pinMappings,
-      realCsr?.content ?? null,
+      realGenerated?.headers ?? null,
     );
     for (const f of defaults) {
       upsertFirmwareFile(projectId, f);
     }
     files = listFirmwareFiles(projectId);
+  } else {
+    // Backfill newly added readonly support headers (soc.h, mem.h, system.h, hw/common.h) for existing projects
+    const params = extractSoCParams(canvas.project, canvas.blocks, canvas.pinMappings);
+    const supportHeaders = buildSyncedSupportHeaders(params, realGenerated);
+    const existingPaths = new Set(files.map((f) => f.path));
+    let added = false;
+    for (const h of supportHeaders) {
+      if (!existingPaths.has(h.path)) {
+        upsertFirmwareFile(projectId, h);
+        added = true;
+      }
+    }
+    if (added) {
+      files = listFirmwareFiles(projectId);
+    }
   }
   const fwDir = writeFirmwareFilesToDisk(canvas.project.slug, files);
-  return { files, usingRealCsr: Boolean(realCsr), fwDir };
+  return { files, usingRealCsr: Boolean(realGenerated), fwDir };
 }
 
 function resolveRiscvToolPair(): { gcc: string; objcopy: string; size: string } {
@@ -1361,22 +1448,9 @@ async function startServer() {
       }
       ensureFirmwareSeeded(id);
       const params = extractSoCParams(canvas.project, canvas.blocks, canvas.pinMappings);
-      const realCsr = findRealLitexCsrHeader(id, canvas.project.slug);
+      const realGenerated = findRealLitexGeneratedHeaders(id, canvas.project.slug);
 
-      const syncedFiles: FirmwareFile[] = [
-        {
-          path: 'include/soc_config.h',
-          language: 'header',
-          content: generateSocConfigHeader(params),
-          readonly: true,
-        },
-        {
-          path: 'include/generated/csr.h',
-          language: 'header',
-          content: realCsr?.content ?? generateFallbackCsrHeader(params),
-          readonly: true,
-        },
-      ];
+      const syncedFiles = buildSyncedSupportHeaders(params, realGenerated);
       if (req.body?.updateLinker) {
         syncedFiles.push({
           path: 'linker.ld',
@@ -1389,10 +1463,13 @@ async function startServer() {
         upsertFirmwareFile(id, f);
       }
       writeFirmwareFilesToDisk(canvas.project.slug, syncedFiles);
+      const syncedNames = realGenerated ? Object.keys(realGenerated.headers).join(', ') : 'fallback csr.h, soc.h, mem.h';
       res.json({
         files: listFirmwareFiles(id),
-        usingRealCsr: Boolean(realCsr),
-        sourcePath: realCsr ? 'LiteX build output (generated/csr.h)' : 'Schematic CSR generator',
+        usingRealCsr: Boolean(realGenerated),
+        sourcePath: realGenerated
+          ? `LiteX build output (generated/{${syncedNames}})`
+          : 'Schematic CSR generator',
       });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -1432,22 +1509,9 @@ async function startServer() {
       };
 
       const params = extractSoCParams(canvas.project, canvas.blocks, canvas.pinMappings);
-      const realCsr = findRealLitexCsrHeader(id, canvas.project.slug);
-      // Always sync latest include/soc_config.h and include/generated/csr.h before compiling
-      const syncSet: FirmwareFile[] = [
-        {
-          path: 'include/soc_config.h',
-          language: 'header',
-          content: generateSocConfigHeader(params),
-          readonly: true,
-        },
-        {
-          path: 'include/generated/csr.h',
-          language: 'header',
-          content: realCsr?.content ?? generateFallbackCsrHeader(params),
-          readonly: true,
-        },
-      ];
+      const realGenerated = findRealLitexGeneratedHeaders(id, canvas.project.slug);
+      // Always sync latest soc_config.h, system.h, hw/common.h, and generated/*.h before compiling
+      const syncSet = buildSyncedSupportHeaders(params, realGenerated);
       for (const f of syncSet) upsertFirmwareFile(id, f);
       writeFirmwareFilesToDisk(canvas.project.slug, listFirmwareFiles(id));
 
@@ -1464,7 +1528,7 @@ async function startServer() {
 
       if (sourceFiles.length === 0) {
         pushLog('stderr', 'No .c or .S source files found in firmware/ directory.');
-        writeEvent({ type: 'done', status: 'failed', diagnostics: [], elfExists: false, binExists: false, usingRealCsr: Boolean(realCsr) });
+        writeEvent({ type: 'done', status: 'failed', diagnostics: [], elfExists: false, binExists: false, usingRealCsr: Boolean(realGenerated) });
         res.end();
         return;
       }
@@ -1472,7 +1536,14 @@ async function startServer() {
       const env = buildToolchainEnv();
       const tools = resolveRiscvToolPair();
       pushLog('info', `[SDK] Compiling ${sourceFiles.join(', ')} (${params.march} / ilp32)`);
-      pushLog('info', `[SDK] CSR header: ${realCsr ? 'Real LiteX generated/csr.h' : 'Schematic fallback csr.h'}`);
+      pushLog(
+        'info',
+        `[SDK] CSR headers: ${
+          realGenerated
+            ? `Real LiteX generated/{${Object.keys(realGenerated.headers).join(', ')}}`
+            : 'Schematic fallback headers'
+        }`,
+      );
 
       const runStep = (cmd: string, args: string[]): Promise<{ code: number; combined: string }> =>
         new Promise((resolve) => {
@@ -1543,7 +1614,7 @@ async function startServer() {
           diagnostics,
           elfExists: fs.existsSync(elfPath),
           binExists: fs.existsSync(binPath),
-          usingRealCsr: Boolean(realCsr),
+          usingRealCsr: Boolean(realGenerated),
           files: allFiles,
         });
         res.end();
@@ -1563,7 +1634,7 @@ async function startServer() {
           diagnostics,
           elfExists: fs.existsSync(elfPath),
           binExists: false,
-          usingRealCsr: Boolean(realCsr),
+          usingRealCsr: Boolean(realGenerated),
           files: allFiles,
         });
         res.end();
@@ -1591,7 +1662,7 @@ async function startServer() {
         diagnostics,
         elfExists: fs.existsSync(elfPath),
         binExists: fs.existsSync(binPath),
-        usingRealCsr: Boolean(realCsr),
+        usingRealCsr: Boolean(realGenerated),
         files: allFiles,
       });
       res.end();
