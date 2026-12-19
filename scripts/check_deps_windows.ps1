@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    SoC Studio — Native Windows Dependency & Toolchain Verification Script (No WSL)
+    SoC Studio - Native Windows Dependency & Toolchain Verification Script (No WSL)
 .DESCRIPTION
     Verifies Node.js 22+ (with node:sqlite), Python venv, LiteX, Migen, Apicula,
     Yosys, nextpnr-himbaechel/nextpnr-gowin, gowin_pack, openFPGALoader,
@@ -155,7 +155,7 @@ function Check-Binary {
 }
 
 Write-Host "=============================================================================================" -ForegroundColor Cyan
-Write-Host "  SoC Studio — Native Windows Toolchain & Runtime Verification (No WSL)" -ForegroundColor Cyan
+Write-Host "  SoC Studio - Native Windows Toolchain & Runtime Verification (No WSL)" -ForegroundColor Cyan
 Write-Host "=============================================================================================" -ForegroundColor Cyan
 if ($DetectedOss) {
     Write-Host "  Detected OSS CAD Suite: $DetectedOss" -ForegroundColor DarkCyan

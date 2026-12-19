@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    SoC Studio — Native Windows Full-Stack Installer (No WSL)
+    SoC Studio - Native Windows Full-Stack Installer (No WSL)
 .DESCRIPTION
     Installs and verifies the complete LiteX + Tang Nano 9K toolchain natively on Windows:
       1. Pre-flight system, disk, architecture, and network checks
@@ -441,7 +441,7 @@ function Ensure-RiscvGcc {
 # MAIN EXECUTION
 # ==============================================================================
 Write-Host "=============================================================================================" -ForegroundColor Cyan
-Write-Host "  SoC Studio — Native Windows Full-Stack Installer (No WSL)" -ForegroundColor Cyan
+Write-Host "  SoC Studio - Native Windows Full-Stack Installer (No WSL)" -ForegroundColor Cyan
 Write-Host "  Log file: $LogFile" -ForegroundColor DarkCyan
 Write-Host "=============================================================================================" -ForegroundColor Cyan
 
@@ -457,7 +457,7 @@ try {
         throw "64-bit Windows (x64) is required for OSS CAD Suite and RISC-V GCC."
     }
     $osVer = [Environment]::OSVersion.VersionString
-    Write-Log OK "Operating System: $osVer (64-bit, Native Windows — no WSL)"
+    Write-Log OK "Operating System: $osVer (64-bit, Native Windows - no WSL)"
 
     $driveLetter = (Split-Path -Qualifier $ToolchainRoot).TrimEnd(':')
     $psDrive = Get-PSDrive -Name $driveLetter -ErrorAction SilentlyContinue
@@ -789,7 +789,7 @@ set "PATH=$pathPrefix;%PATH%"
         $global:LASTEXITCODE = 0
         & $checkerPath -Strict -OssCadSuitePath $selectedOss.Root
         if ($LASTEXITCODE -ne 0) {
-            Write-Log WARN "Some checks failed — review the table above and $LogFile."
+            Write-Log WARN "Some checks failed - review the table above and $LogFile."
             exit $LASTEXITCODE
         }
     } else {
@@ -798,7 +798,7 @@ set "PATH=$pathPrefix;%PATH%"
 
     Write-Host ""
     Write-Host "=============================================================================================" -ForegroundColor Green
-    Write-Host "  Installation Complete! (Native Windows — No WSL)" -ForegroundColor Green
+    Write-Host "  Installation Complete! (Native Windows - No WSL)" -ForegroundColor Green
     Write-Host "  Next steps:" -ForegroundColor White
     Write-Host "    1. Open a NEW PowerShell window (or run: . `"$envPs1`")" -ForegroundColor White
     Write-Host "    2. cd `"$RepoRoot`"" -ForegroundColor White
@@ -811,7 +811,7 @@ set "PATH=$pathPrefix;%PATH%"
     Write-Log ERROR "Installation failed at line ${lineNo}: $($_.Exception.Message)"
     if (Test-Path -LiteralPath $LogFile) {
         Write-Host ""
-        Write-Host "[TRACE] Last 25 lines of $LogFile:" -ForegroundColor Yellow
+        Write-Host "[TRACE] Last 25 lines of ${LogFile}:" -ForegroundColor Yellow
         Get-Content -LiteralPath $LogFile -Tail 25 | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
     }
     exit 1
