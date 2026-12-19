@@ -157,14 +157,69 @@ function Check-Binary {
         $cmd = Get-Command $name -ErrorAction SilentlyContinue
         if ($cmd -and $cmd.Source -and ($cmd.Source -notlike '*\Microsoft\WindowsApps\*')) {
             try {
-                $global:LASTEXITCODE = 0
-                $output = & $cmd.Source @FlagArgs 2>&1
-                $exitCode = $global:LASTEXITCODE
-                $lines = @($output | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' })
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = $cmd.Source
+                $psi.Arguments = ($FlagArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
+                $psi.UseShellExecute = $false
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                $psi.CreateNoWindow = $true
+                if ($DetectedOss -and ($name -like 'yosys*' -or $name -like 'nextpnr*' -or $name -like 'openFPGALoader*')) {
+                    $psi.WorkingDirectory = $DetectedOss
+                    $psi.EnvironmentVariables['YOSYSHQ_ROOT'] = $DetectedOss
+                    $ossLib = Join-Path $DetectedOss 'lib'
+                    $ossBin = Join-Path $DetectedOss 'bin'
+                    $psi.EnvironmentVariables['PATH'] = "$ossBin;$ossLib;$($psi.EnvironmentVariables['PATH'])"
+                }
+                $proc = [System.Diagnostics.Process]::Start($psi)
+                $outTask = $proc.StandardOutput.ReadToEndAsync()
+                $errTask = $proc.StandardError.ReadToEndAsync()
+                $done = $proc.WaitForExit(15000)
+                if (-not $done) {
+                    try { $proc.Kill() } catch {}
+                    $lastError = "$($cmd.Source) timed out"
+                    $proc.Dispose()
+                    continue
+                }
+                $proc.WaitForExit()
+                $exitCode = [int]$proc.ExitCode
+                $stdOut = $outTask.GetAwaiter().GetResult()
+                $stdErr = $errTask.GetAwaiter().GetResult()
+                $proc.Dispose()
+                $lines = @(($stdOut + "`n" + $stdErr) -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
                 $firstLine = if ($lines.Count -gt 0) { $lines[0] } else { '' }
 
-                # If OSS CAD Suite yosys.exe needed environment.ps1 (DLLs / env vars), try isolated subshell
-                if ((-not $firstLine -or $exitCode -lt 0) -and $DetectedOss -and ($name -like 'yosys*')) {
+                # If OSS CAD Suite yosys.exe needed environment.bat / environment.ps1, try isolated subshell
+                if ((-not $firstLine -or $exitCode -ne 0) -and $DetectedOss -and ($name -like 'yosys*')) {
+                    $ossEnvBat = Join-Path $DetectedOss 'environment.bat'
+                    if (Test-Path -LiteralPath $ossEnvBat) {
+                        $subPsi = New-Object System.Diagnostics.ProcessStartInfo
+                        $subPsi.FileName = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+                        $subPsi.Arguments = "/d /s /c `"call `"$ossEnvBat`" >nul 2>&1 && $name $($FlagArgs -join ' ')`""
+                        $subPsi.WorkingDirectory = $DetectedOss
+                        $subPsi.UseShellExecute = $false
+                        $subPsi.RedirectStandardOutput = $true
+                        $subPsi.RedirectStandardError = $true
+                        $subPsi.CreateNoWindow = $true
+                        $sp = [System.Diagnostics.Process]::Start($subPsi)
+                        $so = $sp.StandardOutput.ReadToEndAsync()
+                        $se = $sp.StandardError.ReadToEndAsync()
+                        if ($sp.WaitForExit(15000)) {
+                            $sp.WaitForExit()
+                            $sOut = $so.GetAwaiter().GetResult()
+                            $sErr = $se.GetAwaiter().GetResult()
+                            $sCode = [int]$sp.ExitCode
+                            $sp.Dispose()
+                            $sLines = @(($sOut + "`n" + $sErr) -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+                            if ($sLines.Count -gt 0 -and $sCode -eq 0) {
+                                Report-Pass "$Label ($name)" $sLines[0] "$($cmd.Source) [via environment.bat]"
+                                return $true
+                            }
+                        } else {
+                            try { $sp.Kill() } catch {}
+                            $sp.Dispose()
+                        }
+                    }
                     $ossEnvPs1 = Join-Path $DetectedOss 'environment.ps1'
                     if (Test-Path -LiteralPath $ossEnvPs1) {
                         $escapedEnvPs1 = $ossEnvPs1 -replace "'", "''"

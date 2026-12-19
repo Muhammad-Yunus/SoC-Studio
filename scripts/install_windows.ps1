@@ -140,44 +140,120 @@ function Get-EnvValue {
     return [Environment]::GetEnvironmentVariable($Name)
 }
 
+function Format-ProcessArgs {
+    param([string[]]$ArgsList)
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($arg in $ArgsList) {
+        if ($null -eq $arg) { continue }
+        $s = [string]$arg
+        if ($s -eq '') {
+            $parts.Add('""')
+        } elseif ($s -match '[\s"]') {
+            $escaped = $s -replace '(\\*)"', '$1$1\"'
+            $escaped = $escaped -replace '(\\+)$', '$1$1'
+            $parts.Add('"' + $escaped + '"')
+        } else {
+            $parts.Add($s)
+        }
+    }
+    return ($parts -join ' ')
+}
+
+function Invoke-NativeProbe {
+    param(
+        [string]$FilePath,
+        [string]$ArgumentString = '',
+        [string[]]$Arguments = @(),
+        [string[]]$PrependPaths = @(),
+        [hashtable]$ExtraEnv = @{},
+        [string]$WorkingDirectory = '',
+        [int]$TimeoutMs = 15000
+    )
+    $proc = $null
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $FilePath
+        if ($ArgumentString) {
+            $psi.Arguments = $ArgumentString
+        } elseif ($Arguments.Count -gt 0) {
+            $psi.Arguments = Format-ProcessArgs -ArgsList $Arguments
+        }
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        if ($WorkingDirectory -and (Test-Path -LiteralPath $WorkingDirectory -PathType Container)) {
+            $psi.WorkingDirectory = $WorkingDirectory
+        }
+
+        if ($PrependPaths.Count -gt 0) {
+            $valid = @($PrependPaths | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) })
+            if ($valid.Count -gt 0) {
+                $existingPath = $psi.EnvironmentVariables['PATH']
+                $psi.EnvironmentVariables['PATH'] = (($valid -join ';') + ';' + $existingPath)
+            }
+        }
+        foreach ($k in $ExtraEnv.Keys) {
+            $val = $ExtraEnv[$k]
+            if ($null -eq $val) {
+                if ($psi.EnvironmentVariables.ContainsKey($k)) {
+                    $psi.EnvironmentVariables.Remove($k)
+                }
+            } else {
+                $psi.EnvironmentVariables[$k] = [string]$val
+            }
+        }
+
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        if ($null -eq $proc) {
+            return [PSCustomObject]@{ ExitCode = -1; FirstLine = ''; StdOut = ''; StdErr = ''; Error = 'Process.Start returned null' }
+        }
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $finished = $proc.WaitForExit($TimeoutMs)
+        if (-not $finished) {
+            try { $proc.Kill() } catch {}
+            return [PSCustomObject]@{ ExitCode = -2; FirstLine = ''; StdOut = ''; StdErr = ''; Error = "Timed out after ${TimeoutMs}ms" }
+        }
+        $proc.WaitForExit()
+        $stdOut = $outTask.GetAwaiter().GetResult()
+        $stdErr = $errTask.GetAwaiter().GetResult()
+        $combined = ($stdOut + "`n" + $stdErr) -split '\r?\n'
+        $nonEmpty = @($combined | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+        $first = if ($nonEmpty.Count -gt 0) { $nonEmpty[0] } else { '' }
+        $exitCode = [int]$proc.ExitCode
+        $global:LASTEXITCODE = $exitCode
+        return [PSCustomObject]@{
+            ExitCode  = $exitCode
+            FirstLine = $first
+            StdOut    = $stdOut.Trim()
+            StdErr    = $stdErr.Trim()
+            Error     = ''
+        }
+    } catch {
+        $global:LASTEXITCODE = -1
+        return [PSCustomObject]@{
+            ExitCode  = -1
+            FirstLine = ''
+            StdOut    = ''
+            StdErr    = ''
+            Error     = $_.Exception.Message
+        }
+    } finally {
+        if ($null -ne $proc) { $proc.Dispose() }
+    }
+}
+
 function Invoke-NativeFirstLine {
     param(
         [string]$FilePath,
         [string[]]$Arguments,
         [string[]]$PrependPaths = @(),
-        [hashtable]$ExtraEnv = @{}
+        [hashtable]$ExtraEnv = @{},
+        [string]$WorkingDirectory = ''
     )
-    $prevEap = $ErrorActionPreference
-    $prevPath = $env:PATH
-    $savedEnv = @{}
-    foreach ($k in $ExtraEnv.Keys) {
-        $savedEnv[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
-        [Environment]::SetEnvironmentVariable($k, $ExtraEnv[$k], 'Process')
-    }
-    if ($PrependPaths.Count -gt 0) {
-        $valid = @($PrependPaths | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) })
-        if ($valid.Count -gt 0) {
-            $env:PATH = (($valid -join ';') + ';' + $env:PATH)
-        }
-    }
-    try {
-        $ErrorActionPreference = 'Continue'
-        $global:LASTEXITCODE = 0
-        $out = & $FilePath @Arguments 2>&1
-        $lines = @($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' })
-        if ($lines.Count -gt 0) {
-            return $lines[0]
-        }
-        return ''
-    } catch {
-        return ''
-    } finally {
-        $env:PATH = $prevPath
-        foreach ($k in $savedEnv.Keys) {
-            [Environment]::SetEnvironmentVariable($k, $savedEnv[$k], 'Process')
-        }
-        $ErrorActionPreference = $prevEap
-    }
+    $res = Invoke-NativeProbe -FilePath $FilePath -Arguments $Arguments -PrependPaths $PrependPaths -ExtraEnv $ExtraEnv -WorkingDirectory $WorkingDirectory
+    return $res.FirstLine
 }
 
 function Test-OssCadSuiteDir {
@@ -196,6 +272,8 @@ function Test-OssCadSuiteDir {
 
     $binDir = Join-Path $clean 'bin'
     $libDir = Join-Path $clean 'lib'
+    $py3BinDir = Join-Path $clean 'py3bin'
+    $envBat = Join-Path $clean 'environment.bat'
     $envPs1 = Join-Path $clean 'environment.ps1'
     $sojDir = Join-Path $clean 'share\openFPGALoader'
     $yosys = Join-Path $binDir 'yosys.exe'
@@ -208,41 +286,71 @@ function Test-OssCadSuiteDir {
     $hasNextpnr = (Test-Path -LiteralPath $nextpnrH) -or (Test-Path -LiteralPath $nextpnrG)
     if (-not $hasNextpnr) { return $null }
 
-    # Probe yosys.exe with OSS CAD Suite bin/lib on PATH and YOSYSHQ_ROOT set
-    # so MinGW/MSYS2 DLLs inside lib\ resolve cleanly (e.g. OSS CAD Suite 0.72+)
+    # Probe 1: Direct yosys.exe -V with bin/lib/py3bin on PATH and YOSYSHQ_ROOT set
     $probePaths = @($binDir)
     if (Test-Path -LiteralPath $libDir -PathType Container) { $probePaths += $libDir }
+    if (Test-Path -LiteralPath $py3BinDir -PathType Container) { $probePaths += $py3BinDir }
     $probeEnv = @{ YOSYSHQ_ROOT = $clean }
     if (Test-Path -LiteralPath $sojDir -PathType Container) {
         $probeEnv['OPENFPGALOADER_SOJ_DIR'] = $sojDir
     }
-    $yosysVer = Invoke-NativeFirstLine -FilePath $yosys -Arguments @('-V') -PrependPaths $probePaths -ExtraEnv $probeEnv
-    $usedEnvPs1Fallback = $false
+    $probeErrors = New-Object System.Collections.Generic.List[string]
+    $yosysVer = ''
+    $probeMethod = 'direct'
 
-    # Fallback: probe via isolated child PowerShell loading environment.ps1
-    # (prevents OSS CAD Suite's PYTHONHOME/PYTHONPATH from polluting this session)
+    $p1 = Invoke-NativeProbe -FilePath $yosys -Arguments @('-V') -PrependPaths $probePaths -ExtraEnv $probeEnv -WorkingDirectory $clean
+    if ($p1.FirstLine -and $p1.ExitCode -eq 0) {
+        $yosysVer = $p1.FirstLine
+    } else {
+        $detail1 = if ($p1.Error) { $p1.Error } elseif ($p1.StdErr) { $p1.StdErr } else { "exit $($p1.ExitCode)" }
+        $probeErrors.Add("direct: $detail1")
+    }
+
+    # Probe 2: cmd.exe loading environment.bat (matches YosysHQ official Windows wrapper)
+    if ((-not $yosysVer) -and (Test-Path -LiteralPath $envBat)) {
+        $cmdExe = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+        $p2 = Invoke-NativeProbe -FilePath $cmdExe -ArgumentString "/d /s /c `"call `"$envBat`" >nul 2>&1 && yosys -V`"" -WorkingDirectory $clean
+        if ($p2.FirstLine -and $p2.ExitCode -eq 0) {
+            $yosysVer = $p2.FirstLine
+            $probeMethod = 'environment.bat'
+        } else {
+            $detail2 = if ($p2.Error) { $p2.Error } elseif ($p2.StdErr) { $p2.StdErr } else { "exit $($p2.ExitCode)" }
+            $probeErrors.Add("bat: $detail2")
+        }
+    }
+
+    # Probe 3: isolated child PowerShell loading environment.ps1
     if ((-not $yosysVer) -and (Test-Path -LiteralPath $envPs1)) {
         $escapedEnvPs1 = $envPs1 -replace "'", "''"
         $psExe = Get-Command 'powershell.exe' -ErrorAction SilentlyContinue
         if ($psExe -and $psExe.Source) {
-            $yosysVer = Invoke-NativeFirstLine -FilePath $psExe.Source -Arguments @(
+            $p3 = Invoke-NativeProbe -FilePath $psExe.Source -Arguments @(
                 '-NoProfile',
                 '-ExecutionPolicy', 'Bypass',
                 '-Command', "& { . '$escapedEnvPs1'; yosys -V }"
-            )
-            if ($yosysVer) { $usedEnvPs1Fallback = $true }
+            ) -WorkingDirectory $clean
+            if ($p3.FirstLine -and $p3.ExitCode -eq 0) {
+                $yosysVer = $p3.FirstLine
+                $probeMethod = 'environment.ps1'
+            } else {
+                $detail3 = if ($p3.Error) { $p3.Error } elseif ($p3.StdErr) { $p3.StdErr } else { "exit $($p3.ExitCode)" }
+                $probeErrors.Add("ps1: $detail3")
+            }
         }
     }
 
+    $yosysDiag = ''
     if (-not $yosysVer) {
-        $lastCode = $global:LASTEXITCODE
-        $yosysVer = if ($lastCode -and $lastCode -ne 0) { "unknown (exit $lastCode)" } else { 'unknown' }
+        $yosysDiag = ($probeErrors -join ' | ')
+        $yosysVer = 'unknown'
     }
 
     return [PSCustomObject]@{
         Root               = $clean
         Bin                = $binDir
         Lib                = $libDir
+        EnvBat             = $envBat
+        HasEnvBat          = (Test-Path -LiteralPath $envBat)
         EnvPs1             = $envPs1
         HasEnvPs1          = (Test-Path -LiteralPath $envPs1)
         SojDir             = $sojDir
@@ -250,7 +358,9 @@ function Test-OssCadSuiteDir {
         HasGowinPack       = (Test-Path -LiteralPath $gowinPack)
         HasLoader          = (Test-Path -LiteralPath $loader)
         YosysVersion       = $yosysVer
-        UsedEnvPs1Fallback = $usedEnvPs1Fallback
+        YosysProbeMethod   = $probeMethod
+        YosysDiag          = $yosysDiag
+        UsedEnvPs1Fallback = ($probeMethod -ne 'direct')
         NextpnrTool        = if (Test-Path -LiteralPath $nextpnrH) { 'nextpnr-himbaechel.exe' } else { 'nextpnr-gowin.exe' }
     }
 }
@@ -504,7 +614,7 @@ Write-Host "  SoC Studio - Native Windows Full-Stack Installer (No WSL)" -Foregr
 Write-Host "  Log file: $LogFile" -ForegroundColor DarkCyan
 Write-Host "=============================================================================================" -ForegroundColor Cyan
 
-Write-Log INFO "Session started (PowerShell $($PSVersionTable.PSVersion), Repo: $RepoRoot)"
+Write-Log INFO "Session started (rev win-ps-v3, PowerShell $($PSVersionTable.PSVersion), Repo: $RepoRoot)"
 
 try {
     # --------------------------------------------------------------------------
@@ -623,7 +733,9 @@ try {
     Write-Log OK "Selected OSS CAD Suite: $($selectedOss.Root)"
     Write-Log INFO "  Yosys: $($selectedOss.YosysVersion) | PnR: $($selectedOss.NextpnrTool) | gowin_pack: $($selectedOss.HasGowinPack) | openFPGALoader: $($selectedOss.HasLoader)"
     if ($selectedOss.UsedEnvPs1Fallback) {
-        Write-Log INFO "  Verified Yosys via environment.ps1 ($($selectedOss.EnvPs1))"
+        Write-Log INFO "  Verified Yosys via $($selectedOss.YosysProbeMethod)"
+    } elseif ($selectedOss.YosysDiag) {
+        Write-Log WARN "  Yosys probe details: $($selectedOss.YosysDiag)"
     }
     $env:OSS_CAD_SUITE_ROOT = $selectedOss.Root
     $env:OSS_CAD_SUITE_BIN = $selectedOss.Bin
@@ -634,6 +746,10 @@ try {
     $ossPathAdd = @($selectedOss.Bin)
     if (Test-Path -LiteralPath $selectedOss.Lib -PathType Container) {
         $ossPathAdd += $selectedOss.Lib
+    }
+    $ossPy3Bin = Join-Path $selectedOss.Root 'py3bin'
+    if (Test-Path -LiteralPath $ossPy3Bin -PathType Container) {
+        $ossPathAdd += $ossPy3Bin
     }
     $env:PATH = "$env:PATH;$($ossPathAdd -join ';')"
 
