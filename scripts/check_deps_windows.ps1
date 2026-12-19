@@ -289,28 +289,28 @@ if ($pythonExe) {
     $pyVer = (& $pythonExe --version 2>&1 | Select-Object -First 1 | Out-String).Trim()
     Report-Pass 'Python 3 Runtime' $pyVer $pythonExe
 
-    $litexCheck = & $pythonExe -c 'import migen, litex, litex_boards.platforms.sipeed_tang_nano_9k as p; dev = p.Platform(toolchain="apicula").device; print(dev)' 2>&1
+    $litexCheck = 'import migen, litex, litex_boards.platforms.sipeed_tang_nano_9k as p; print(p.Platform(toolchain="apicula").device)' | & $pythonExe - 2>&1
     if ($LASTEXITCODE -eq 0) {
         Report-Pass 'LiteX + Migen + Tang Nano 9K' (($litexCheck | Select-Object -Last 1 | Out-String).Trim()) $pythonExe
     } else {
         Report-Fail 'LiteX + LiteX-Boards' (($litexCheck | Select-Object -Last 2 | Out-String).Trim() -replace '\r?\n', ' ') 'Re-run scripts\install_windows.ps1'
     }
 
-    $apyCheck = & $pythonExe -c 'import apycula; print("apycula ok")' 2>&1
+    $apyCheck = 'import apycula; print("apycula ok")' | & $pythonExe - 2>&1
     if ($LASTEXITCODE -eq 0) {
         Report-Pass 'Apicula Python Library' 'installed' $pythonExe
     } else {
         Report-Fail 'Apicula Python Library' 'apycula import failed' 'Run: venv\Scripts\pip.exe install apycula'
     }
 
-    $cpuCheck = & $pythonExe -c 'import pythondata_cpu_picorv32, pythondata_cpu_vexriscv; print("picorv32+vexriscv ok")' 2>&1
+    $cpuCheck = 'import pythondata_cpu_picorv32, pythondata_cpu_vexriscv; print("picorv32+vexriscv ok")' | & $pythonExe - 2>&1
     if ($LASTEXITCODE -eq 0) {
         Report-Pass 'CPU Cores (PicoRV32 + VexRiscv)' 'installed' $pythonExe
     } else {
         Report-Warn 'CPU Cores' 'One or both pythondata CPU packages missing'
     }
 
-    $mesonOk = & $pythonExe -c 'import mesonbuild, sys; print("meson ok")' 2>&1
+    $mesonOk = 'import mesonbuild, sys; print("meson ok")' | & $pythonExe - 2>&1
     if ($LASTEXITCODE -eq 0) {
         Report-Pass 'Meson Build System' 'installed' $pythonExe
     } else {

@@ -870,17 +870,12 @@ try {
         }
     }
 
-    $prevEap = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        $litexVerify = & $venvPython -c 'import migen, litex, litex_boards.platforms.sipeed_tang_nano_9k as p; print(p.Platform(toolchain="apicula").device)' 2>&1
-    } finally {
-        $ErrorActionPreference = $prevEap
+    $litexVerify = Invoke-NativeProbe -FilePath $venvPython -Arguments @('-c', 'import migen, litex, litex_boards.platforms.sipeed_tang_nano_9k as p; print(p.Platform(toolchain="apicula").device)')
+    if ($litexVerify.ExitCode -ne 0) {
+        $errText = if ($litexVerify.StdErr) { $litexVerify.StdErr } elseif ($litexVerify.Error) { $litexVerify.Error } else { $litexVerify.StdOut }
+        throw "LiteX smoke test failed (exit $($litexVerify.ExitCode)): $errText"
     }
-    if ($LASTEXITCODE -ne 0) {
-        throw "LiteX smoke test failed: $($litexVerify | Out-String)"
-    }
-    Write-Log OK "LiteX verified for Sipeed Tang Nano 9K ($(($litexVerify | Select-Object -Last 1).ToString().Trim()))"
+    Write-Log OK "LiteX verified for Sipeed Tang Nano 9K ($($litexVerify.FirstLine))"
 
     # --------------------------------------------------------------------------
     # [5/6] xPack GNU RISC-V Embedded GCC
