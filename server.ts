@@ -1709,10 +1709,14 @@ async function startServer() {
       const writeEvent = (payload: Record<string, unknown>) => {
         if (!res.writableEnded) res.write(`${JSON.stringify(payload)}\n`);
       };
-      const pushLog = (stream: BuildLogEntry['stream'], message: string) => {
+      const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+      const isProgressBarLine = (s: string) =>
+        /^\|[=>\- #.]+\|\s*\d+%/.test(s) || /^\[[=>\- #.]+\]\s*\d+(?:\.\d+)?%/.test(s);
+
+      const pushLog = (stream: BuildLogEntry['stream'], message: string, customId?: string) => {
         writeEvent({
           type: 'log',
-          entry: { id: `up_${Date.now()}_${seq++}`, timestamp: now(), stream, message },
+          entry: { id: customId ?? `up_${Date.now()}_${seq++}`, timestamp: now(), stream, message },
         });
       };
 
@@ -1739,7 +1743,7 @@ async function startServer() {
       writeEvent({ type: 'phase', label: `Uploading firmware via ${port} @ ${baud}...` });
       pushLog(
         'info',
-        `[UART Upload] Ensure MobaXterm/PuTTY on ${port} is closed. Auto-triggering 'serialboot' via --serial-boot (or press S2 while waiting).`,
+        `[UART Upload] Close MobaXterm/PuTTY on ${port}, then press reset button S2 (Pin 3) on Tang Nano 9K to start transfer.`,
       );
       pushLog('info', `$ ${path.basename(cmd)} ${args.join(' ')}`);
 
@@ -1747,6 +1751,8 @@ async function startServer() {
       let uploadCompleted = false;
       let finishedByBoot = false;
       let timedOut = false;
+      let lastProgressLine = '';
+      const uploadRunId = Date.now();
       let postBootTimer: ReturnType<typeof setTimeout> | null = null;
       res.on('close', () => {
         if (postBootTimer) clearTimeout(postBootTimer);
@@ -1771,7 +1777,7 @@ async function startServer() {
           if (!uploadCompleted) {
             pushLog(
               'warn',
-              'litex_term timed out after 45s. Close other serial terminals, verify board is at litex> or press S2 AFTER starting upload.',
+              'litex_term timed out after 45s. Close other serial terminals and press S2 AFTER starting upload.',
             );
           }
           try {
@@ -1781,15 +1787,22 @@ async function startServer() {
           }
         }, 45_000);
         const handleLine = (kind: 'stdout' | 'stderr', line: string) => {
-          const trimmed = line.trimEnd();
-          if (!trimmed.trim()) return;
-          pushLog(kind, trimmed);
+          const cleaned = stripAnsi(line).trimEnd();
+          const trimmed = cleaned.trim();
+          if (!trimmed) return;
+          if (isProgressBarLine(trimmed)) {
+            if (trimmed === lastProgressLine) return;
+            lastProgressLine = trimmed;
+            pushLog(kind, cleaned, `up_progress_${uploadRunId}_${uploadCompleted ? 'done' : 'active'}`);
+            return;
+          }
+          pushLog(kind, cleaned);
           if (
             !uploadCompleted &&
             /executing booted program|upload complete|uploaded \d+ bytes|bare-metal firmware boot/i.test(trimmed)
           ) {
             uploadCompleted = true;
-            // Allow ~4s of live UART output so the boot banner/ticks appear, then release COM port cleanly.
+            // Allow ~5s of live UART output so the boot banner/ticks appear, then release COM port cleanly.
             postBootTimer = setTimeout(() => {
               finishedByBoot = true;
               try {
@@ -1797,7 +1810,7 @@ async function startServer() {
               } catch {
                 // ignore
               }
-            }, 4_000);
+            }, 5_000);
           }
         };
         const attach = (stream: NodeJS.ReadableStream | null, kind: 'stdout' | 'stderr') => {

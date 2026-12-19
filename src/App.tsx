@@ -506,7 +506,18 @@ export default function App() {
               label?: string;
               status?: 'succeeded' | 'failed';
             };
-            if (evt.type === 'log' && evt.entry) setLogs((prev) => [...prev.slice(-1499), evt.entry!]);
+            if (evt.type === 'log' && evt.entry) {
+              const incoming = evt.entry;
+              setLogs((prev) => {
+                const idx = prev.findIndex((item) => item.id === incoming.id);
+                if (idx >= 0) {
+                  const next = prev.slice();
+                  next[idx] = incoming;
+                  return next;
+                }
+                return [...prev.slice(-1499), incoming];
+              });
+            }
             if (evt.type === 'phase' && evt.label) setStatusMessage(evt.label);
             if (evt.type === 'done') finalStatus = evt.status ?? 'failed';
           } catch {
