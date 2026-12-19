@@ -106,19 +106,23 @@ function buildToolchainEnv(): NodeJS.ProcessEnv {
 
   const candidatePaths: Array<string | undefined> = IS_WINDOWS
     ? [
-        // Keep LiteX virtualenv, RISC-V GCC, and Make ahead of OSS CAD Suite
-        // so OSS CAD Suite's bundled python3.exe never shadows the LiteX venv.
+        // Order is critical on Windows to avoid 0xC0000139 (STATUS_ENTRYPOINT_NOT_FOUND):
+        // 1. Keep LiteX virtualenv Scripts FIRST so venv python.exe / gowin_pack.exe win.
+        // 2. Put OSS CAD Suite bin/lib/py3bin BEFORE riscv-gcc\bin and Git\usr\bin so
+        //    yosys.exe and nextpnr-himbaechel.exe load their own libstdc++/libgcc/libwinpthread
+        //    from oss-cad-suite\lib instead of incompatible DLLs in riscv-gcc\bin.
+        //    (riscv-none-elf-gcc.exe still loads its own DLLs from its own exe directory first.)
         process.env.LITEX_VENV_BIN,
         path.join(home, '.ecs-toolchain', 'venv', 'Scripts'),
-        path.join(home, '.ecs-toolchain', 'riscv-gcc', 'bin'),
-        'C:\\Program Files (x86)\\GnuWin32\\bin',
-        'C:\\Program Files\\Git\\usr\\bin',
         process.env.OSS_CAD_SUITE_BIN,
         ...winOssRoots.flatMap((dir) => [
           path.join(dir, 'bin'),
           path.join(dir, 'lib'),
           path.join(dir, 'py3bin'),
         ]),
+        path.join(home, '.ecs-toolchain', 'riscv-gcc', 'bin'),
+        'C:\\Program Files (x86)\\GnuWin32\\bin',
+        'C:\\Program Files\\Git\\usr\\bin',
       ]
     : [
         process.env.LITEX_VENV_BIN,
@@ -211,6 +215,13 @@ function firstNonEmptyLine(text: string): string {
   );
 }
 
+function formatExitCode(code: string | number | undefined): string {
+  if (typeof code === 'number' && code > 0x7fffffff) {
+    return `0x${(code >>> 0).toString(16).toUpperCase()}`;
+  }
+  return String(code ?? '');
+}
+
 async function checkCommand(
   candidates: string[],
   args: string[],
@@ -223,9 +234,23 @@ async function checkCommand(
     Boolean(ossRoot) &&
     candidates.some((c) => /^(yosys|nextpnr|openfpgaloader)/i.test(path.basename(c)));
 
+  // For Windows OSS CAD Suite binaries, put oss-cad-suite\bin, \lib, and \py3bin at the
+  // very front of PATH (mirrors check_deps_windows.ps1) to guarantee matching MinGW DLLs.
+  const toolEnv: NodeJS.ProcessEnv = { ...env };
+  if (isOssTool && ossRoot) {
+    const ossDirs = [
+      path.join(ossRoot, 'bin'),
+      path.join(ossRoot, 'lib'),
+      path.join(ossRoot, 'py3bin'),
+    ].filter((dir) => fs.existsSync(dir));
+    const currentSegs = (toolEnv.PATH ?? '').split(path.delimiter).filter(Boolean);
+    toolEnv.PATH = Array.from(new Set([...ossDirs, ...currentSegs])).join(path.delimiter);
+    toolEnv.YOSYSHQ_ROOT = ossRoot;
+  }
+
   try {
     const { stdout, stderr } = await execFileAsync(exe, args, {
-      env,
+      env: toolEnv,
       cwd: isOssTool ? ossRoot : undefined,
       timeout: 15000,
       maxBuffer: 512 * 1024,
@@ -243,13 +268,14 @@ async function checkCommand(
             const safeArgs = args.map((a) => a.replace(/"/g, '')).join(' ');
             const { stdout, stderr } = await execFileAsync(
               process.env.ComSpec || 'cmd.exe',
-              ['/d', '/s', '/c', `call "${envBat}" >nul 2>&1 && ${cmdName} ${safeArgs}`],
+              ['/d', '/s', '/c', `"call "${envBat}" >nul 2>&1 && ${cmdName} ${safeArgs}"`],
               {
-                env,
+                env: toolEnv,
                 cwd: ossRoot,
                 timeout: 15000,
                 maxBuffer: 512 * 1024,
                 windowsHide: true,
+                windowsVerbatimArguments: true,
               },
             );
             const text = firstNonEmptyLine(`${stdout}\n${stderr}`);
@@ -263,8 +289,14 @@ async function checkCommand(
       }
     }
     const e = err as Error & { code?: string | number; stderr?: string };
-    console.warn(`[check-deps] Failed running ${exe} ${args.join(' ')}: ${e.code ?? ''} ${e.message}`);
-    return { available: false, version: null, binaryPath: exe };
+    const codeLabel = formatExitCode(e.code);
+    console.warn(`[check-deps] Failed running ${exe} ${args.join(' ')}: ${codeLabel} ${e.message}`);
+    const existsOnDisk = path.isAbsolute(exe) && fs.existsSync(exe);
+    return {
+      available: false,
+      version: existsOnDisk && codeLabel ? `Found but failed (${codeLabel})` : null,
+      binaryPath: exe,
+    };
   }
 }
 

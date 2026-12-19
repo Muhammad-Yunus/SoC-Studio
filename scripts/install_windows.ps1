@@ -909,14 +909,21 @@ try {
     Write-Log STEP "=== [6/6] Generating Environment Profiles & Running Verification ==="
 
     $makePathEntry = if ($makeDir) { $makeDir } else { '' }
-    # Order matters: keep LiteX venv\Scripts, RISC-V GCC, and Make BEFORE OSS CAD Suite
-    # so OSS CAD Suite's bundled python3.exe never shadows the LiteX virtualenv Python.
-    $pathParts = @($venvScripts, $riscvBin)
-    if ($makePathEntry) { $pathParts += $makePathEntry }
-    $pathParts += $selectedOss.Bin
+    # Order matters on Windows (prevents 0xC0000139 STATUS_ENTRYPOINT_NOT_FOUND):
+    # 1. LiteX venv\Scripts first so venv python.exe / gowin_pack.exe win.
+    # 2. OSS CAD Suite bin/lib/py3bin BEFORE riscv-gcc\bin so yosys.exe and
+    #    nextpnr-himbaechel.exe load their own MinGW DLLs from oss-cad-suite\lib.
+    #    (riscv-none-elf-gcc.exe still resolves its own DLLs from its own directory.)
+    $pathParts = @($venvScripts, $selectedOss.Bin)
     if (Test-Path -LiteralPath $selectedOss.Lib -PathType Container) {
         $pathParts += $selectedOss.Lib
     }
+    $ossPy3BinPath = Join-Path $selectedOss.Root 'py3bin'
+    if (Test-Path -LiteralPath $ossPy3BinPath -PathType Container) {
+        $pathParts += $ossPy3BinPath
+    }
+    $pathParts += $riscvBin
+    if ($makePathEntry) { $pathParts += $makePathEntry }
     $pathPrefix = ($pathParts | Select-Object -Unique) -join ';'
 
     $sojLinePs1 = if ($selectedOss.HasSojDir) { "`$env:OPENFPGALOADER_SOJ_DIR = `"$($selectedOss.SojDir)`"" } else { '# OPENFPGALOADER_SOJ_DIR not present' }
