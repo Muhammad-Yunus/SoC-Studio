@@ -94,6 +94,22 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1 -OssCadSu
 powershell -ExecutionPolicy Bypass -File .\scripts\check_deps_windows.ps1 -Strict
 ```
 
+#### USB-JTAG Driver Setup (Sipeed Tang Nano 9K on Windows)
+
+The Tang Nano 9K uses an onboard **BL702** USB bridge that emulates an FT2232 dual-channel device (`0403:6010`). If `openFPGALoader` fails with `unable to open ftdi device: -4 (usb_open() failed)`, bind **Interface 0** to `WinUSB` once using [Zadig](https://zadig.akeo.ie/):
+
+1. Plug in the Tang Nano 9K and open **Zadig**.
+2. Click **Options** -> check **List All Devices**.
+3. Select **`Dual RS232-HS (Interface 0)`** (`0403 6010`). **Leave Interface 1 unchanged** so the USB-UART COM port continues working.
+4. Set the target driver to **`WinUSB`** and click **Replace Driver**.
+5. Verify detection in PowerShell:
+
+```powershell
+openFPGALoader -b tangnano9k --detect
+```
+
+Once `GW1N(R)-9C` (`idcode 0x100481b`) is listed, run **Build & Flash -> Flash via JTAG** from SoC Studio (SRAM load) or flash persistently with `openFPGALoader -b tangnano9k -f <file.fs>`.
+
 ### Google Colab Hosting
 
 Open `SoC_Studio_Colab_Runtime.ipynb` in Google Colab, run each cell sequentially to install Node.js 22, LiteX, OSS CAD Suite, and RISC-V GCC, verify the installation, build the frontend, and expose the server via ngrok.
