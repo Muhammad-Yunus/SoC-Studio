@@ -10,7 +10,14 @@ import {
   Terminal,
   Trash2,
 } from 'lucide-react';
-import type { BuildLogEntry, PinMapping, SchematicBlock } from '../types/soc.ts';
+import type {
+  BuildLogEntry,
+  FirmwareDiagnostic,
+  FirmwareMemoryUsage,
+  PinMapping,
+  SchematicBlock,
+  WorkspaceMode,
+} from '../types/soc.ts';
 import { estimateResources } from '../lib/defaultProject.ts';
 
 export type BottomTab = 'output' | 'terminal' | 'problems' | 'telemetry';
@@ -30,30 +37,40 @@ interface TelemetryData {
 
 interface BottomPanelAndStatusBarProps {
   projectId: number;
+  workspaceMode?: WorkspaceMode;
   activeTab: BottomTab;
   onTabChange: (tab: BottomTab) => void;
   logs: BuildLogEntry[];
   blocks: SchematicBlock[];
   pinMappings: PinMapping[];
+  firmwareDiagnostics?: FirmwareDiagnostic[];
+  firmwareMemory?: FirmwareMemoryUsage | null;
+  cursorInfo?: { line: number; col: number };
   statusMessage: string;
   targetShortLabel: string;
   isBuilding?: boolean;
   onClearLogs: () => void;
   onRunTerminalCommand: (cmd: string) => void;
+  onJumpToDiagnostic?: (file: string, line: number) => void;
 }
 
 export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = ({
   projectId,
+  workspaceMode = 'soc',
   activeTab,
   onTabChange,
   logs,
   blocks,
   pinMappings,
+  firmwareDiagnostics = [],
+  firmwareMemory = null,
+  cursorInfo,
   statusMessage,
   targetShortLabel,
   isBuilding = false,
   onClearLogs,
   onRunTerminalCommand,
+  onJumpToDiagnostic,
 }) => {
   const [cmdInput, setCmdInput] = useState('');
   const [telemetry, setTelemetry] = useState<TelemetryData | null>(null);
@@ -264,7 +281,7 @@ export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = (
               { id: 'terminal', label: 'Terminal', icon: Terminal },
               {
                 id: 'problems',
-                label: `Problems${drcIssues.length > 0 ? ` (${drcIssues.length})` : ''}`,
+                label: `Problems (${workspaceMode === 'firmware' ? firmwareDiagnostics.length : drcIssues.length})`,
                 icon: AlertTriangle,
               },
               { id: 'telemetry', label: 'Live Telemetry', icon: Activity },
@@ -367,58 +384,126 @@ export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = (
         )}
 
         {activeTab === 'output' && (
-          <div className="grid grid-cols-3 gap-4 text-[12px] text-slate-700 py-1">
-            <div>
-              <div className="font-semibold text-slate-800 mb-1">FPGA Resource Estimate (GW1NR-9C)</div>
-              <div className="font-mono-tech text-[11.5px] space-y-0.5 text-slate-600">
-                <div>LUT4 Utilization: {res.luts} / {res.lutLimit} ({((res.luts / res.lutLimit) * 100).toFixed(1)}%)</div>
-                <div>Flash / Bitstream: {res.flashBytes.toLocaleString()} B ({res.flashPct}%)</div>
-                <div>BSRAM / SRAM: {res.sramBytes.toLocaleString()} B ({res.sramPct}%)</div>
+          workspaceMode === 'firmware' ? (
+            <div className="grid grid-cols-3 gap-4 text-[12px] text-slate-700 py-1">
+              <div>
+                <div className="font-semibold text-slate-800 mb-1">Firmware ELF Footprint (RV32I)</div>
+                <div className="font-mono-tech text-[11.5px] space-y-0.5 text-slate-600">
+                  {firmwareMemory ? (
+                    <>
+                      <div>.text: {firmwareMemory.text.toLocaleString()} B · .data: {firmwareMemory.data.toLocaleString()} B</div>
+                      <div>.bss: {firmwareMemory.bss.toLocaleString()} B · bin: {firmwareMemory.binSize.toLocaleString()} B</div>
+                      <div>SRAM: {firmwareMemory.totalUsed.toLocaleString()} / {firmwareMemory.sramSize.toLocaleString()} B ({((firmwareMemory.totalUsed / Math.max(1, firmwareMemory.sramSize)) * 100).toFixed(1)}%)</div>
+                    </>
+                  ) : (
+                    <div>Not compiled yet. Click Build Firmware to generate ELF &amp; BIN.</div>
+                  )}
+                </div>
+              </div>
+              <div>
+                <div className="font-semibold text-slate-800 mb-1">SDK Output Artifacts</div>
+                <div className="font-mono-tech text-[11.5px] space-y-0.5 text-slate-600">
+                  <div>firmware/build/firmware.elf</div>
+                  <div>firmware/build/firmware.bin</div>
+                  <div>firmware/include/generated/csr.h</div>
+                </div>
+              </div>
+              <div>
+                <div className="font-semibold text-slate-800 mb-1">Toolchain &amp; Boot</div>
+                <div className="font-mono-tech text-[11.5px] space-y-0.5 text-slate-600">
+                  <div>Compiler: riscv-none-elf-gcc (-Os)</div>
+                  <div>Loader: litex_term (UART 115200)</div>
+                  <div>Origin: 0x10000000 (SRAM boot)</div>
+                </div>
               </div>
             </div>
-            <div>
-              <div className="font-semibold text-slate-800 mb-1">LiteX Target Outputs</div>
-              <div className="font-mono-tech text-[11.5px] space-y-0.5 text-slate-600">
-                <div>target_tang_nano_9k.py (SoCCore)</div>
-                <div>tang_nano_9k.cst ({pinMappings.length} I/O constraints)</div>
-                <div>generated/csr.h &amp; generated/csr.json</div>
+          ) : (
+            <div className="grid grid-cols-3 gap-4 text-[12px] text-slate-700 py-1">
+              <div>
+                <div className="font-semibold text-slate-800 mb-1">FPGA Resource Estimate (GW1NR-9C)</div>
+                <div className="font-mono-tech text-[11.5px] space-y-0.5 text-slate-600">
+                  <div>LUT4 Utilization: {res.luts} / {res.lutLimit} ({((res.luts / res.lutLimit) * 100).toFixed(1)}%)</div>
+                  <div>Flash / Bitstream: {res.flashBytes.toLocaleString()} B ({res.flashPct}%)</div>
+                  <div>BSRAM / SRAM: {res.sramBytes.toLocaleString()} B ({res.sramPct}%)</div>
+                </div>
+              </div>
+              <div>
+                <div className="font-semibold text-slate-800 mb-1">LiteX Target Outputs</div>
+                <div className="font-mono-tech text-[11.5px] space-y-0.5 text-slate-600">
+                  <div>target_tang_nano_9k.py (SoCCore)</div>
+                  <div>tang_nano_9k.cst ({pinMappings.length} I/O constraints)</div>
+                  <div>generated/csr.h &amp; generated/csr.json</div>
+                </div>
+              </div>
+              <div>
+                <div className="font-semibold text-slate-800 mb-1">Bare-Metal Firmware &amp; Flash</div>
+                <div className="font-mono-tech text-[11.5px] space-y-0.5 text-slate-600">
+                  <div>LiteX BIOS / C Firmware (RV32IMC)</div>
+                  <div>Toolchain: Yosys + nextpnr-himbaechel</div>
+                  <div>Programmer: openFPGALoader (JTAG)</div>
+                </div>
               </div>
             </div>
-            <div>
-              <div className="font-semibold text-slate-800 mb-1">Bare-Metal Firmware &amp; Flash</div>
-              <div className="font-mono-tech text-[11.5px] space-y-0.5 text-slate-600">
-                <div>LiteX BIOS / C Firmware (RV32IMC)</div>
-                <div>Toolchain: Yosys + nextpnr-himbaechel</div>
-                <div>Programmer: openFPGALoader (JTAG)</div>
-              </div>
-            </div>
-          </div>
+          )
         )}
 
         {activeTab === 'problems' && (
-          <div className="space-y-1.5 text-[12px]">
-            {drcIssues.length === 0 ? (
-              <div className="flex items-center gap-2 text-emerald-700 py-2">
-                <CheckCircle2 className="w-4 h-4" />
-                <span>Design Rule Check passed: 0 address conflicts, all clocks &amp; Wishbone slaves verified.</span>
-              </div>
-            ) : (
-              drcIssues.map((issue, i) => (
-                <div
-                  key={i}
-                  className={`flex items-center gap-2 px-2 py-1 rounded-[3px] border ${
-                    issue.severity === 'error'
-                      ? 'bg-red-50 border-red-200 text-red-700'
-                      : 'bg-amber-50 border-amber-200 text-amber-800'
-                  }`}
-                >
-                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                  <span className="font-mono-tech font-semibold">{issue.code}</span>
-                  <span>{issue.message}</span>
+          workspaceMode === 'firmware' ? (
+            <div className="space-y-1 text-[11.5px]">
+              {firmwareDiagnostics.length === 0 ? (
+                <div className="flex items-center gap-2 text-emerald-700 py-2">
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>No C lint or compiler issues detected.</span>
                 </div>
-              ))
-            )}
-          </div>
+              ) : (
+                firmwareDiagnostics.map((d, i) => (
+                  <button
+                    key={`${d.file}_${d.line}_${i}`}
+                    type="button"
+                    onClick={() => onJumpToDiagnostic?.(d.file, d.line)}
+                    className={`w-full text-left flex items-center gap-2 px-2 py-1 rounded-[3px] border transition-colors ${
+                      d.severity === 'error'
+                        ? 'bg-red-50 border-red-200 text-red-700 hover:bg-red-100/70'
+                        : d.severity === 'warning'
+                        ? 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100/70'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span className="font-mono-tech font-semibold shrink-0">{d.code}</span>
+                    <span className="truncate">{d.message}</span>
+                    <span className="ml-auto font-mono-tech text-[10.5px] opacity-75 shrink-0">
+                      {d.file}:{d.line}{d.column ? `:${d.column}` : ''}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+          ) : (
+            <div className="space-y-1.5 text-[12px]">
+              {drcIssues.length === 0 ? (
+                <div className="flex items-center gap-2 text-emerald-700 py-2">
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>Design Rule Check passed: 0 address conflicts, all clocks &amp; Wishbone slaves verified.</span>
+                </div>
+              ) : (
+                drcIssues.map((issue, i) => (
+                  <div
+                    key={i}
+                    className={`flex items-center gap-2 px-2 py-1 rounded-[3px] border ${
+                      issue.severity === 'error'
+                        ? 'bg-red-50 border-red-200 text-red-700'
+                        : 'bg-amber-50 border-amber-200 text-amber-800'
+                    }`}
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span className="font-mono-tech font-semibold">{issue.code}</span>
+                    <span>{issue.message}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          )
         )}
 
         {activeTab === 'telemetry' && (
@@ -485,9 +570,15 @@ export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = (
           </span>
         </div>
         <div className="flex items-center gap-2.5 shrink-0">
+          {workspaceMode === 'firmware' && cursorInfo && (
+            <>
+              <span>Ln {cursorInfo.line}, Col {cursorInfo.col}</span>
+              <span className="text-slate-300">|</span>
+            </>
+          )}
           <span>Target: {targetShortLabel}</span>
           <span className="text-slate-300">|</span>
-          <span>16px Orthogonal Grid</span>
+          <span>{workspaceMode === 'firmware' ? 'C (RV32I Bare-Metal)' : '16px Orthogonal Grid'}</span>
         </div>
       </footer>
     </div>

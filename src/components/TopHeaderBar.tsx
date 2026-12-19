@@ -6,30 +6,37 @@ import {
   Download,
   FileCode2,
   Hammer,
+  Layers,
   Package,
   Pencil,
   Plus,
+  RefreshCw,
   Save,
   Settings,
+  TerminalSquare,
+  Upload,
   Zap,
   Check,
 } from 'lucide-react';
-import type { Project } from '../types/soc.ts';
+import type { Project, WorkspaceMode } from '../types/soc.ts';
 import { TARGET_BOARDS } from '../lib/defaultProject.ts';
 
 interface TopHeaderBarProps {
   projects: Project[];
   activeProject: Project;
+  workspaceMode: WorkspaceMode;
   activeTab: 'design' | 'code';
   selectedBoardId: string;
   isSaving: boolean;
   justSaved: boolean;
   isBuilding: boolean;
+  onToggleWorkspaceMode: () => void;
   onSelectProject: (projectId: number) => void;
   onOpenNewProject: () => void;
   onSelectBoard: (boardId: string) => void;
   onTabChange: (tab: 'design' | 'code') => void;
   onBuildAction: (mode: 'build_soc' | 'flash_jtag' | 'generate_script') => void;
+  onFirmwareAction: (mode: 'build' | 'upload' | 'sync' | 'download_bin' | 'download_elf') => void;
   onDownloadBitstream: () => void;
   onDownloadBundle: () => void;
   onSave: () => void;
@@ -39,16 +46,19 @@ interface TopHeaderBarProps {
 export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
   projects,
   activeProject,
+  workspaceMode,
   activeTab,
   selectedBoardId,
   isSaving,
   justSaved,
   isBuilding,
+  onToggleWorkspaceMode,
   onSelectProject,
   onOpenNewProject,
   onSelectBoard,
   onTabChange,
   onBuildAction,
+  onFirmwareAction,
   onDownloadBitstream,
   onDownloadBundle,
   onSave,
@@ -202,45 +212,82 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
         </div>
       </div>
 
-      {/* Center: Segmented Control (ONLY Design | Code) */}
-      <div className="flex items-center bg-black/15 border border-white/15 rounded-[5px] p-0.5 shrink-0">
-        <button
-          type="button"
-          onClick={() => onTabChange('design')}
-          className={`flex items-center gap-1.5 px-3 py-1 rounded-[4px] text-[12px] font-medium transition-colors whitespace-nowrap ${
-            activeTab === 'design'
-              ? 'bg-white/22 text-white border border-white/25 shadow-xs'
-              : 'text-white/80 hover:text-white border border-transparent'
-          }`}
-        >
-          <Pencil className="w-3.5 h-3.5" />
-          <span>Design</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => onTabChange('code')}
-          className={`flex items-center gap-1.5 px-3 py-1 rounded-[4px] text-[12px] font-medium transition-colors whitespace-nowrap ${
-            activeTab === 'code'
-              ? 'bg-white/22 text-white border border-white/25 shadow-xs'
-              : 'text-white/80 hover:text-white border border-transparent'
-          }`}
-        >
-          <Code2 className="w-3.5 h-3.5" />
-          <span>Code</span>
-        </button>
-      </div>
+      {/* Center: Segmented Control (Design | Code) in SoC mode, SDK subpath cue in Firmware mode */}
+      {workspaceMode === 'soc' ? (
+        <div className="flex items-center bg-black/15 border border-white/15 rounded-[5px] p-0.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => onTabChange('design')}
+            className={`flex items-center gap-1.5 px-3 py-1 rounded-[4px] text-[12px] font-medium transition-colors whitespace-nowrap ${
+              activeTab === 'design'
+                ? 'bg-white/22 text-white border border-white/25 shadow-xs'
+                : 'text-white/80 hover:text-white border border-transparent'
+            }`}
+          >
+            <Pencil className="w-3.5 h-3.5" />
+            <span>Design</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onTabChange('code')}
+            className={`flex items-center gap-1.5 px-3 py-1 rounded-[4px] text-[12px] font-medium transition-colors whitespace-nowrap ${
+              activeTab === 'code'
+                ? 'bg-white/22 text-white border border-white/25 shadow-xs'
+                : 'text-white/80 hover:text-white border border-transparent'
+            }`}
+          >
+            <Code2 className="w-3.5 h-3.5" />
+            <span>Code</span>
+          </button>
+        </div>
+      ) : (
+        <div className="hidden lg:flex items-center gap-2 px-3 py-1 rounded-[4px] bg-black/15 border border-white/15 text-white/95 text-[12px] shrink-0">
+          <TerminalSquare className="w-3.5 h-3.5 text-white/85" />
+          <span className="font-medium">Firmware SDK</span>
+          <span className="text-white/40">/</span>
+          <span className="font-mono-tech text-[11.5px] text-white/85">firmware</span>
+        </div>
+      )}
 
-      {/* Right: Split Build & Flash + Save + Settings */}
+      {/* Right: Mode Toggle + Split Build & Flash + Save + Settings */}
       <div className="flex items-center gap-2 shrink-0">
+        {/* Workspace Mode Toggle (placed directly to the left of Build & Flash group) */}
+        <button
+          type="button"
+          onClick={onToggleWorkspaceMode}
+          title={workspaceMode === 'soc' ? 'Switch to Firmware SDK view' : 'Return to SoC Design view'}
+          className="flex items-center gap-1.5 px-2.5 py-1 h-[28px] rounded-[4px] border border-white/30 bg-white/12 hover:bg-white/22 text-white text-[12px] font-medium transition-colors whitespace-nowrap"
+        >
+          {workspaceMode === 'soc' ? (
+            <>
+              <TerminalSquare className="w-3.5 h-3.5" />
+              <span>Firmware</span>
+            </>
+          ) : (
+            <>
+              <Layers className="w-3.5 h-3.5" />
+              <span>SoC Design</span>
+            </>
+          )}
+        </button>
+
         <div className="relative flex items-center">
           <button
             type="button"
             disabled={isBuilding}
-            onClick={() => onBuildAction('build_soc')}
+            onClick={() =>
+              workspaceMode === 'soc' ? onBuildAction('build_soc') : onFirmwareAction('build')
+            }
             className="flex items-center gap-1.5 px-3 py-1 h-[28px] rounded-l-[4px] border border-white/30 bg-white/18 hover:bg-white/25 disabled:opacity-60 text-white text-[12px] font-medium transition-colors whitespace-nowrap"
           >
             <Zap className="w-3.5 h-3.5" />
-            <span>{isBuilding ? 'Building...' : 'Build & Flash'}</span>
+            <span>
+              {isBuilding
+                ? 'Building...'
+                : workspaceMode === 'soc'
+                ? 'Build & Flash'
+                : 'Build Firmware'}
+            </span>
           </button>
           <button
             type="button"
@@ -256,63 +303,126 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
           </button>
 
           {buildMenuOpen && (
-            <div className="absolute right-0 top-[34px] w-[234px] bg-white border border-[#D8DCE3] rounded-[4px] shadow-xl py-1 z-50">
-              <button
-                type="button"
-                onClick={() => {
-                  setBuildMenuOpen(false);
-                  onBuildAction('build_soc');
-                }}
-                className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
-              >
-                <Hammer className="w-3.5 h-3.5 text-slate-600 shrink-0" />
-                <span>Build SoC</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setBuildMenuOpen(false);
-                  onBuildAction('flash_jtag');
-                }}
-                className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
-              >
-                <Cpu className="w-3.5 h-3.5 text-slate-600 shrink-0" />
-                <span>Flash via JTAG</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setBuildMenuOpen(false);
-                  onBuildAction('generate_script');
-                }}
-                className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
-              >
-                <FileCode2 className="w-3.5 h-3.5 text-slate-600 shrink-0" />
-                <span>Generate Python Script</span>
-              </button>
-              <div className="my-1 border-t border-slate-100" />
-              <button
-                type="button"
-                onClick={() => {
-                  setBuildMenuOpen(false);
-                  onDownloadBitstream();
-                }}
-                className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
-              >
-                <Download className="w-3.5 h-3.5 text-[#C43E3E] shrink-0" />
-                <span>Download Bitstream (.fs)</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setBuildMenuOpen(false);
-                  onDownloadBundle();
-                }}
-                className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
-              >
-                <Package className="w-3.5 h-3.5 text-slate-600 shrink-0" />
-                <span>Download Build (.tar.gz)</span>
-              </button>
+            <div className="absolute right-0 top-[34px] w-[240px] bg-white border border-[#D8DCE3] rounded-[4px] shadow-xl py-1 z-50">
+              {workspaceMode === 'soc' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBuildMenuOpen(false);
+                      onBuildAction('build_soc');
+                    }}
+                    className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                  >
+                    <Hammer className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                    <span>Build SoC</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBuildMenuOpen(false);
+                      onBuildAction('flash_jtag');
+                    }}
+                    className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                  >
+                    <Cpu className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                    <span>Flash via JTAG</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBuildMenuOpen(false);
+                      onBuildAction('generate_script');
+                    }}
+                    className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                  >
+                    <FileCode2 className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                    <span>Generate Python Script</span>
+                  </button>
+                  <div className="my-1 border-t border-slate-100" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBuildMenuOpen(false);
+                      onDownloadBitstream();
+                    }}
+                    className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                  >
+                    <Download className="w-3.5 h-3.5 text-[#C43E3E] shrink-0" />
+                    <span>Download Bitstream (.fs)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBuildMenuOpen(false);
+                      onDownloadBundle();
+                    }}
+                    className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                  >
+                    <Package className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                    <span>Download Build (.tar.gz)</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBuildMenuOpen(false);
+                      onFirmwareAction('build');
+                    }}
+                    className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                  >
+                    <Hammer className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                    <span>Build Firmware (.elf/.bin)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBuildMenuOpen(false);
+                      onFirmwareAction('upload');
+                    }}
+                    className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-[#C43E3E] shrink-0" />
+                    <span>Upload via UART (litex_term)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBuildMenuOpen(false);
+                      onFirmwareAction('sync');
+                    }}
+                    className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                    <span>Sync SoC Headers (csr.h)</span>
+                  </button>
+                  <div className="my-1 border-t border-slate-100" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBuildMenuOpen(false);
+                      onFirmwareAction('download_bin');
+                    }}
+                    className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                  >
+                    <Download className="w-3.5 h-3.5 text-[#C43E3E] shrink-0" />
+                    <span>Download firmware.bin</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBuildMenuOpen(false);
+                      onFirmwareAction('download_elf');
+                    }}
+                    className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                  >
+                    <Package className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                    <span>Download firmware.elf</span>
+                  </button>
+                </>
+              )}
             </div>
           )}
         </div>

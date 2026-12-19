@@ -110,6 +110,44 @@ openFPGALoader -b tangnano9k --detect
 
 Once `GW1N(R)-9C` (`idcode 0x100481b`) is listed, run **Build & Flash -> Flash via JTAG** from SoC Studio (SRAM load) or flash persistently with `openFPGALoader -b tangnano9k -f <file.fs>`.
 
+#### Verified Hardware Boot Log (Onboard USB-UART @ 115200)
+
+Pins `17` (TX) and `18` (RX) are wired internally on the Tang Nano 9K PCB to the onboard **BL702** USB-UART bridge (**Interface 1**), so no external USB-TTL adapter is required. Open the board's COM port at **`115200` baud (`8N1`, no flow control)** and press `Enter` (or reset button **`S2` / Pin 3**):
+
+```text
+        __   _ __      _  __
+       / /  (_) /____ | |/_/
+      / /__/ / __/ -_)>  <
+     /____/_/\__/\__/_/|_|
+   Build your hardware, easily!
+
+ (c) Copyright 2012-2024 Enjoy-Digital
+ (c) Copyright 2007-2015 M-Labs
+
+ BIOS CRC passed (1a02fe0d)
+
+ LiteX git sha1: --------
+
+--=============== SoC ==================--
+CPU:            PicoRV32 @ 27MHz
+BUS:            wishbone 32-bit @ 4GiB
+CSR:            32-bit data
+ROM:            32.0KiB
+SRAM:           16.0KiB
+
+
+--============== Boot ==================--
+Booting from serial...
+Press Q or ESC to abort boot completely.
+sL5DdSMmkekro
+             Timeout
+No boot medium found
+
+--============= Console ================--
+
+litex>
+```
+
 ### Google Colab Hosting
 
 Open `SoC_Studio_Colab_Runtime.ipynb` in Google Colab, run each cell sequentially to install Node.js 22, LiteX, OSS CAD Suite, and RISC-V GCC, verify the installation, build the frontend, and expose the server via ngrok.

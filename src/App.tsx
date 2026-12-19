@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { FluentProvider, webLightTheme } from '@fluentui/react-components';
 import { BlockLibrarySidebar } from './components/BlockLibrarySidebar.tsx';
 import {
@@ -6,6 +6,9 @@ import {
   type BottomTab,
 } from './components/BottomPanelAndStatusBar.tsx';
 import { CodeView } from './components/CodeView.tsx';
+import { FirmwareEditor } from './components/FirmwareEditor.tsx';
+import { FirmwareExplorerSidebar } from './components/FirmwareExplorerSidebar.tsx';
+import { FirmwareOutlineSidebar } from './components/FirmwareOutlineSidebar.tsx';
 import { NewProjectModal } from './components/NewProjectModal.tsx';
 import { RightBoardAndPropsSidebar } from './components/RightBoardAndPropsSidebar.tsx';
 import {
@@ -14,6 +17,7 @@ import {
 } from './components/SchematicCanvas.tsx';
 import { SettingsModal } from './components/SettingsModal.tsx';
 import { TopHeaderBar } from './components/TopHeaderBar.tsx';
+import { lintFirmwareFile } from './lib/cAnalyzer.ts';
 import {
   TARGET_BOARDS,
   TANG_NANO_9K_BTN_POOL,
@@ -26,6 +30,9 @@ import { TANG_NANO_9K_LVCMOS18_PINS } from './lib/propertyOptions.ts';
 import type {
   BuildLogEntry,
   BuildResult,
+  FirmwareDiagnostic,
+  FirmwareFile,
+  FirmwareMemoryUsage,
   GeneratedFile,
   LibraryCatalogItem,
   PinMapping,
@@ -33,6 +40,7 @@ import type {
   ProjectCanvasPayload,
   SchematicBlock,
   SchematicNet,
+  WorkspaceMode,
 } from './types/soc.ts';
 
 const INITIAL_PROJECT: Project = {
@@ -72,12 +80,30 @@ export default function App() {
   const [nets, setNets] = useState<SchematicNet[]>(INITIAL_PRESET.nets);
   const [pinMappings, setPinMappings] = useState<PinMapping[]>(INITIAL_PRESET.pinMappings);
 
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('soc');
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>('blk_uart');
   const [highlightedPinId, setHighlightedPinId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'design' | 'code'>('design');
   const [selectedBoardId, setSelectedBoardId] = useState<string>('tang_nano_9k');
   const [toolMode, setToolMode] = useState<CanvasToolMode>('select');
   const [libraryCollapsed, setLibraryCollapsed] = useState(false);
+
+  // Firmware SDK workspace state (sub-implementation of the active SoC project)
+  const [fwFiles, setFwFiles] = useState<FirmwareFile[]>([]);
+  const [fwOpenPaths, setFwOpenPaths] = useState<string[]>([]);
+  const [fwActivePath, setFwActivePath] = useState<string>('src/main.c');
+  const [fwDirtyPaths, setFwDirtyPaths] = useState<Set<string>>(() => new Set());
+  const [fwUsingRealCsr, setFwUsingRealCsr] = useState(false);
+  const [fwBinExists, setFwBinExists] = useState(false);
+  const [fwMemory, setFwMemory] = useState<FirmwareMemoryUsage | null>(null);
+  const [fwGccDiagnostics, setFwGccDiagnostics] = useState<FirmwareDiagnostic[]>([]);
+  const [fwSerialPorts, setFwSerialPorts] = useState<string[]>([]);
+  const [fwSelectedPort, setFwSelectedPort] = useState<string>('COM10');
+  const [fwSelectedBaud, setFwSelectedBaud] = useState<number>(115200);
+  const [fwExplorerCollapsed, setFwExplorerCollapsed] = useState(false);
+  const [fwCursor, setFwCursor] = useState<{ line: number; col: number }>({ line: 1, col: 1 });
+  const [fwJumpRequest, setFwJumpRequest] = useState<{ path: string; line: number; seq: number } | null>(null);
+  const [fwIsUploading, setFwIsUploading] = useState(false);
 
   const [bottomTab, setBottomTab] = useState<BottomTab>('terminal');
   const [logs, setLogs] = useState<BuildLogEntry[]>(INITIAL_LOGS);
@@ -107,6 +133,48 @@ export default function App() {
     [],
   );
 
+  const loadFirmwarePorts = useCallback(async (projectId: number) => {
+    try {
+      const res = await fetch(`/api/projects/${projectId}/firmware/ports`);
+      if (!res.ok) return;
+      const data = (await res.json()) as { ports: string[] };
+      setFwSerialPorts(data.ports);
+      if (data.ports.length > 0) {
+        setFwSelectedPort((prev) => (data.ports.includes(prev) ? prev : data.ports[data.ports.length - 1]));
+      }
+    } catch {
+      // ignore port scan error
+    }
+  }, []);
+
+  const loadFirmwareWorkspace = useCallback(async (projectId: number) => {
+    try {
+      const res = await fetch(`/api/projects/${projectId}/firmware/files`);
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        files: FirmwareFile[];
+        usingRealCsr: boolean;
+        binExists: boolean;
+      };
+      setFwFiles(data.files);
+      setFwUsingRealCsr(data.usingRealCsr);
+      setFwBinExists(data.binExists);
+      setFwDirtyPaths(new Set());
+      setFwGccDiagnostics([]);
+      const defaultFile =
+        data.files.find((f) => f.path === 'src/main.c') ?? data.files[0];
+      if (defaultFile) {
+        setFwActivePath(defaultFile.path);
+        setFwOpenPaths([defaultFile.path]);
+      } else {
+        setFwActivePath('');
+        setFwOpenPaths([]);
+      }
+    } catch {
+      // ignore offline error
+    }
+  }, []);
+
   const loadProjectCanvas = useCallback(async (projectId: number) => {
     const res = await fetch(`/api/projects/${projectId}/canvas`);
     if (!res.ok) return;
@@ -118,7 +186,11 @@ export default function App() {
     const uartOrFirst = data.blocks.find((b) => b.blockType === 'uart') ?? data.blocks[0];
     setSelectedBlockId(uartOrFirst?.id ?? null);
     setHighlightedPinId(null);
-  }, []);
+    if (workspaceMode === 'firmware') {
+      void loadFirmwareWorkspace(projectId);
+      void loadFirmwarePorts(projectId);
+    }
+  }, [workspaceMode, loadFirmwareWorkspace, loadFirmwarePorts]);
 
   // Load projects & initial backend state on mount
   useEffect(() => {
@@ -193,6 +265,309 @@ export default function App() {
     if (tab === 'code') {
       void handleGenerateCode();
     }
+  };
+
+  const handleToggleWorkspaceMode = () => {
+    const next: WorkspaceMode = workspaceMode === 'soc' ? 'firmware' : 'soc';
+    setWorkspaceMode(next);
+    if (next === 'firmware') {
+      void loadFirmwareWorkspace(activeProject.id);
+      void loadFirmwarePorts(activeProject.id);
+      setStatusMessage(`SDK loaded — ${activeProject.slug}/firmware`);
+      appendLog('info', `[SDK] Opened firmware workspace for ${activeProject.slug}.`);
+    } else {
+      setStatusMessage('Ready — Click Build & Flash');
+    }
+  };
+
+  const handleSelectFirmwareFile = (filePath: string) => {
+    setFwActivePath(filePath);
+    setFwOpenPaths((prev) => (prev.includes(filePath) ? prev : [...prev, filePath]));
+  };
+
+  const handleCloseFirmwareTab = (filePath: string) => {
+    setFwOpenPaths((prev) => {
+      const next = prev.filter((p) => p !== filePath);
+      if (fwActivePath === filePath) {
+        setFwActivePath(next[next.length - 1] ?? '');
+      }
+      return next;
+    });
+  };
+
+  const handleChangeFirmwareContent = (filePath: string, content: string) => {
+    setFwFiles((prev) => prev.map((f) => (f.path === filePath ? { ...f, content } : f)));
+    setFwDirtyPaths((prev) => {
+      if (prev.has(filePath)) return prev;
+      const next = new Set(prev);
+      next.add(filePath);
+      return next;
+    });
+  };
+
+  const handleSaveFirmwareFiles = useCallback(async (silent = false) => {
+    const toSave = fwFiles.filter((f) => !f.readonly && (fwDirtyPaths.size === 0 || fwDirtyPaths.has(f.path)));
+    if (toSave.length === 0) return;
+    setIsSaving(true);
+    try {
+      const res = await fetch(`/api/projects/${activeProject.id}/firmware/files`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          files: toSave.map((f) => ({ path: f.path, content: f.content })),
+        }),
+      });
+      if (res.ok) {
+        setFwDirtyPaths(new Set());
+        setJustSaved(true);
+        setTimeout(() => setJustSaved(false), 1600);
+        if (!silent) {
+          setStatusMessage(`Saved ${toSave.length} firmware file(s)`);
+          appendLog('success', `[SDK] Saved ${toSave.map((f) => f.path).join(', ')} to SQLite & disk.`);
+        }
+      }
+    } finally {
+      setIsSaving(false);
+    }
+  }, [activeProject.id, fwFiles, fwDirtyPaths, appendLog]);
+
+  const handleCreateFirmwareFile = async (filePath: string) => {
+    const lower = filePath.toLowerCase();
+    const guard = filePath.replace(/[^a-zA-Z0-9]/g, '_').toUpperCase();
+    const starter = lower.endsWith('.h')
+      ? `#ifndef __${guard}\n#define __${guard}\n\n#include <stdint.h>\n\n#endif /* __${guard} */\n`
+      : lower.endsWith('.c')
+      ? `#include <stdint.h>\n#include "soc_config.h"\n\n`
+      : '';
+    const res = await fetch(`/api/projects/${activeProject.id}/firmware/files`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: filePath, content: starter }),
+    });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => null)) as { error?: string } | null;
+      appendLog('stderr', err?.error ?? `Failed to create ${filePath}`);
+      return;
+    }
+    const data = (await res.json()) as { files: FirmwareFile[] };
+    setFwFiles(data.files);
+    handleSelectFirmwareFile(filePath);
+    appendLog('success', `[SDK] Created firmware/${filePath}`);
+  };
+
+  const handleDeleteFirmwareFile = async (filePath: string) => {
+    const res = await fetch(`/api/projects/${activeProject.id}/firmware/files`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: filePath }),
+    });
+    if (!res.ok) return;
+    const data = (await res.json()) as { files: FirmwareFile[] };
+    setFwFiles(data.files);
+    handleCloseFirmwareTab(filePath);
+    setFwDirtyPaths((prev) => {
+      const next = new Set(prev);
+      next.delete(filePath);
+      return next;
+    });
+    appendLog('info', `[SDK] Deleted firmware/${filePath}`);
+  };
+
+  const handleSyncFirmwareHeaders = async () => {
+    setBottomTab('terminal');
+    const res = await fetch(`/api/projects/${activeProject.id}/firmware/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ updateLinker: false }),
+    });
+    if (!res.ok) {
+      appendLog('stderr', '[SDK] Failed to sync SoC headers.');
+      return;
+    }
+    const data = (await res.json()) as {
+      files: FirmwareFile[];
+      usingRealCsr: boolean;
+      sourcePath: string;
+    };
+    setFwFiles(data.files);
+    setFwUsingRealCsr(data.usingRealCsr);
+    setStatusMessage(`Synced headers from ${data.sourcePath}`);
+    appendLog('success', `[SDK] Synced soc_config.h & generated/csr.h (${data.sourcePath}).`);
+  };
+
+  const handleBuildFirmware = async () => {
+    setIsBuilding(true);
+    setBottomTab('terminal');
+    setStatusMessage('Compiling bare-metal firmware...');
+    try {
+      await handleSaveFirmwareFiles(true);
+      const res = await fetch(`/api/projects/${activeProject.id}/firmware/build`, {
+        method: 'POST',
+      });
+      if (!res.body) {
+        appendLog('stderr', '[SDK] Firmware build response stream missing.');
+        return;
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      let finalStatus: 'succeeded' | 'failed' = 'failed';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() ?? '';
+        for (const raw of lines) {
+          const trimmed = raw.trim();
+          if (!trimmed) continue;
+          try {
+            const evt = JSON.parse(trimmed) as {
+              type: 'log' | 'phase' | 'done';
+              entry?: BuildLogEntry;
+              label?: string;
+              status?: 'succeeded' | 'failed';
+              memory?: FirmwareMemoryUsage;
+              diagnostics?: FirmwareDiagnostic[];
+              binExists?: boolean;
+              usingRealCsr?: boolean;
+              files?: FirmwareFile[];
+            };
+            if (evt.type === 'log' && evt.entry) {
+              setLogs((prev) => [...prev.slice(-1499), evt.entry!]);
+            } else if (evt.type === 'phase' && evt.label) {
+              setStatusMessage(evt.label);
+            } else if (evt.type === 'done') {
+              finalStatus = evt.status ?? 'failed';
+              if (evt.memory) setFwMemory(evt.memory);
+              if (evt.diagnostics) setFwGccDiagnostics(evt.diagnostics);
+              if (typeof evt.binExists === 'boolean') setFwBinExists(evt.binExists);
+              if (typeof evt.usingRealCsr === 'boolean') setFwUsingRealCsr(evt.usingRealCsr);
+              if (evt.files) setFwFiles(evt.files);
+            }
+          } catch {
+            // ignore partial line
+          }
+        }
+      }
+      if (finalStatus === 'succeeded') {
+        setStatusMessage('Firmware build succeeded — Ready to upload via UART');
+      } else {
+        setBottomTab('problems');
+        setStatusMessage('Firmware build failed — see Problems / Terminal');
+      }
+    } catch (err) {
+      appendLog('stderr', `[SDK] Build error: ${(err as Error).message}`);
+      setStatusMessage('Firmware build error');
+    } finally {
+      setIsBuilding(false);
+    }
+  };
+
+  const handleUploadFirmware = async () => {
+    const port = fwSelectedPort.trim();
+    if (!port) {
+      appendLog('warn', '[SDK] Specify a serial port (e.g. COM10 or /dev/ttyUSB0).');
+      return;
+    }
+    setFwIsUploading(true);
+    setBottomTab('terminal');
+    setStatusMessage(`Uploading firmware via ${port} @ ${fwSelectedBaud}...`);
+    try {
+      const res = await fetch(`/api/projects/${activeProject.id}/firmware/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ port, baud: fwSelectedBaud }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => null)) as { error?: string } | null;
+        appendLog('stderr', err?.error ?? `Upload failed (HTTP ${res.status})`);
+        setStatusMessage('UART upload failed — see Terminal');
+        return;
+      }
+      if (!res.body) return;
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      let finalStatus: 'succeeded' | 'failed' = 'failed';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() ?? '';
+        for (const raw of lines) {
+          const trimmed = raw.trim();
+          if (!trimmed) continue;
+          try {
+            const evt = JSON.parse(trimmed) as {
+              type: 'log' | 'phase' | 'done';
+              entry?: BuildLogEntry;
+              label?: string;
+              status?: 'succeeded' | 'failed';
+            };
+            if (evt.type === 'log' && evt.entry) setLogs((prev) => [...prev.slice(-1499), evt.entry!]);
+            if (evt.type === 'phase' && evt.label) setStatusMessage(evt.label);
+            if (evt.type === 'done') finalStatus = evt.status ?? 'failed';
+          } catch {
+            // ignore
+          }
+        }
+      }
+      setStatusMessage(
+        finalStatus === 'succeeded'
+          ? `Firmware uploaded over ${port}`
+          : 'UART upload failed — see Terminal',
+      );
+    } catch (err) {
+      appendLog('stderr', `[UART Upload] ${(err as Error).message}`);
+      setStatusMessage('UART upload failed');
+    } finally {
+      setFwIsUploading(false);
+    }
+  };
+
+  const handleDownloadFirmware = async (kind: 'bin' | 'elf') => {
+    setBottomTab('terminal');
+    try {
+      const res = await fetch(`/api/projects/${activeProject.id}/firmware/download/${kind}`);
+      if (!res.ok) {
+        const err = (await res.json().catch(() => null)) as { error?: string } | null;
+        appendLog('stderr', err?.error ?? `Download failed (HTTP ${res.status})`);
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${activeProject.slug}_firmware.${kind}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      appendLog('success', `[SDK] Downloaded ${activeProject.slug}_firmware.${kind} (${blob.size} B).`);
+    } catch (err) {
+      appendLog('stderr', `[SDK] Download failed: ${(err as Error).message}`);
+    }
+  };
+
+  const handleFirmwareAction = (
+    mode: 'build' | 'upload' | 'sync' | 'download_bin' | 'download_elf',
+  ) => {
+    if (mode === 'build') void handleBuildFirmware();
+    else if (mode === 'upload') void handleUploadFirmware();
+    else if (mode === 'sync') void handleSyncFirmwareHeaders();
+    else if (mode === 'download_bin') void handleDownloadFirmware('bin');
+    else if (mode === 'download_elf') void handleDownloadFirmware('elf');
+  };
+
+  const handleJumpToFirmwareLine = (filePath: string, line: number) => {
+    const matched =
+      fwFiles.find((f) => f.path === filePath) ??
+      fwFiles.find((f) => f.path.endsWith(`/${filePath}`) || filePath.endsWith(`/${f.path}`));
+    const targetPath = matched?.path ?? filePath;
+    handleSelectFirmwareFile(targetPath);
+    setFwJumpRequest((prev) => ({ path: targetPath, line, seq: (prev?.seq ?? 0) + 1 }));
   };
 
   const handleBuildAction = async (
@@ -771,18 +1146,43 @@ export default function App() {
   const currentBoard =
     TARGET_BOARDS.find((b) => b.id === selectedBoardId) ?? TARGET_BOARDS[0];
 
+  const cpuBlock = blocks.find((b) => b.blockType === 'picorv32' || b.blockType === 'vexriscv');
+  const crgBlock = blocks.find((b) => b.blockType === 'crg_pll');
+  const sramBlock = blocks.find((b) => b.blockType === 'integrated_sram');
+  const memMapBlock = blocks.find((b) => b.blockType === 'memory_map');
+  const fwCpuLabel = cpuBlock?.blockType === 'vexriscv' ? 'VexRiscv (RV32I)' : 'PicoRV32 (RV32I)';
+  const fwSysClkMHz = Math.max(1, Number(crgBlock?.properties['Sys Clock (MHz)'] ?? 27) || 27);
+  const fwSramBytes = sramBlock
+    ? parseSizeBytes(sramBlock.properties['Size (Bytes)'], 16384)
+    : parseSizeBytes(memMapBlock?.properties['SRAM Size'], 16384);
+
+  const activeFwFile = fwFiles.find((f) => f.path === fwActivePath);
+
+  const firmwareDiagnostics = useMemo(() => {
+    if (workspaceMode !== 'firmware') return [];
+    const paths = fwFiles.map((f) => f.path);
+    const lintDiags: FirmwareDiagnostic[] = [];
+    for (const f of fwFiles) {
+      if (f.readonly) continue;
+      lintDiags.push(...lintFirmwareFile(f.path, f.content, f.language, paths, fwSramBytes));
+    }
+    return [...fwGccDiagnostics, ...lintDiags];
+  }, [workspaceMode, fwFiles, fwGccDiagnostics, fwSramBytes]);
+
   return (
     <FluentProvider theme={webLightTheme} className="h-screen w-screen flex flex-col overflow-hidden">
       <div className="h-screen w-screen flex flex-col overflow-hidden bg-white text-slate-900">
-        {/* Top Soft Red Fluent Header Bar */}
+        {/* Top Soft Red Fluent Header Bar (shared by SoC Design & Firmware SDK modes) */}
         <TopHeaderBar
           projects={projects}
           activeProject={activeProject}
+          workspaceMode={workspaceMode}
           activeTab={activeTab}
           selectedBoardId={selectedBoardId}
           isSaving={isSaving}
           justSaved={justSaved}
-          isBuilding={isBuilding}
+          isBuilding={isBuilding || fwIsUploading}
+          onToggleWorkspaceMode={handleToggleWorkspaceMode}
           onSelectProject={(id) => void loadProjectCanvas(id)}
           onOpenNewProject={() => setNewProjectOpen(true)}
           onSelectBoard={(id) => {
@@ -792,72 +1192,150 @@ export default function App() {
           }}
           onTabChange={handleTabChange}
           onBuildAction={(mode) => void handleBuildAction(mode)}
+          onFirmwareAction={handleFirmwareAction}
           onDownloadBitstream={() => void handleDownloadArtifact('bitstream')}
           onDownloadBundle={() => void handleDownloadArtifact('bundle')}
-          onSave={() => void handleSaveCanvas(false)}
+          onSave={() =>
+            workspaceMode === 'firmware'
+              ? void handleSaveFirmwareFiles(false)
+              : void handleSaveCanvas(false)
+          }
           onOpenSettings={() => setSettingsOpen(true)}
         />
 
-        {/* Middle Workbench (Left Block Library + Center Canvas/Code + Right Board & Properties) */}
+        {/* Middle Workbench: switches cleanly between SoC Design and Firmware SDK */}
         <div className="flex-1 flex min-h-0 overflow-hidden">
-          <BlockLibrarySidebar
-            collapsed={libraryCollapsed}
-            onToggleCollapse={() => setLibraryCollapsed((v) => !v)}
-            onAddBlock={(item) => handleAddBlock(item)}
-          />
+          {workspaceMode === 'soc' ? (
+            <>
+              <BlockLibrarySidebar
+                collapsed={libraryCollapsed}
+                onToggleCollapse={() => setLibraryCollapsed((v) => !v)}
+                onAddBlock={(item) => handleAddBlock(item)}
+              />
 
-          <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
-            {activeTab === 'design' ? (
-              <SchematicCanvas
-                blocks={blocks}
-                nets={nets}
+              <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+                {activeTab === 'design' ? (
+                  <SchematicCanvas
+                    blocks={blocks}
+                    nets={nets}
+                    pinMappings={pinMappings}
+                    selectedBlockId={selectedBlockId}
+                    highlightedPinId={highlightedPinId}
+                    toolMode={toolMode}
+                    onToolModeChange={setToolMode}
+                    onSelectBlock={setSelectedBlockId}
+                    onMoveBlock={handleMoveBlock}
+                    onDeleteBlock={handleDeleteBlock}
+                    onDropLibraryBlock={(item, x, y) => handleAddBlock(item, x, y)}
+                    onAddNet={handleAddNet}
+                    onProbeInspect={(msg) => {
+                      setBottomTab('terminal');
+                      appendLog('info', msg);
+                    }}
+                    onSelectPin={handleSelectPin}
+                  />
+                ) : (
+                  <CodeView
+                    files={generatedFiles}
+                    isGenerating={isGenerating}
+                    onRegenerate={() => void handleGenerateCode()}
+                  />
+                )}
+
+                <BottomPanelAndStatusBar
+                  projectId={activeProject.id}
+                  workspaceMode="soc"
+                  activeTab={bottomTab}
+                  onTabChange={setBottomTab}
+                  logs={logs}
+                  blocks={blocks}
+                  pinMappings={pinMappings}
+                  statusMessage={statusMessage}
+                  targetShortLabel={currentBoard.shortLabel}
+                  isBuilding={isBuilding}
+                  onClearLogs={() => setLogs([])}
+                  onRunTerminalCommand={handleTerminalCommand}
+                />
+              </main>
+
+              <RightBoardAndPropsSidebar
+                selectedBlock={selectedBlock}
                 pinMappings={pinMappings}
-                selectedBlockId={selectedBlockId}
                 highlightedPinId={highlightedPinId}
-                toolMode={toolMode}
-                onToolModeChange={setToolMode}
-                onSelectBlock={setSelectedBlockId}
-                onMoveBlock={handleMoveBlock}
-                onDeleteBlock={handleDeleteBlock}
-                onDropLibraryBlock={(item, x, y) => handleAddBlock(item, x, y)}
-                onAddNet={handleAddNet}
-                onProbeInspect={(msg) => {
-                  setBottomTab('terminal');
-                  appendLog('info', msg);
-                }}
                 onSelectPin={handleSelectPin}
+                onUpdateBlockProperty={handleUpdateBlockProperty}
+                onUpdatePinPackage={handleUpdatePinPackage}
               />
-            ) : (
-              <CodeView
-                files={generatedFiles}
-                isGenerating={isGenerating}
-                onRegenerate={() => void handleGenerateCode()}
+            </>
+          ) : (
+            <>
+              <FirmwareExplorerSidebar
+                projectSlug={activeProject.slug}
+                files={fwFiles}
+                activePath={fwActivePath}
+                dirtyPaths={fwDirtyPaths}
+                usingRealCsr={fwUsingRealCsr}
+                collapsed={fwExplorerCollapsed}
+                onToggleCollapse={() => setFwExplorerCollapsed((v) => !v)}
+                onSelectFile={handleSelectFirmwareFile}
+                onCreateFile={handleCreateFirmwareFile}
+                onDeleteFile={handleDeleteFirmwareFile}
+                onSyncHeaders={handleSyncFirmwareHeaders}
               />
-            )}
 
-            <BottomPanelAndStatusBar
-              projectId={activeProject.id}
-              activeTab={bottomTab}
-              onTabChange={setBottomTab}
-              logs={logs}
-              blocks={blocks}
-              pinMappings={pinMappings}
-              statusMessage={statusMessage}
-              targetShortLabel={currentBoard.shortLabel}
-              isBuilding={isBuilding}
-              onClearLogs={() => setLogs([])}
-              onRunTerminalCommand={handleTerminalCommand}
-            />
-          </main>
+              <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+                <FirmwareEditor
+                  openPaths={fwOpenPaths}
+                  activeFile={activeFwFile}
+                  dirtyPaths={fwDirtyPaths}
+                  diagnostics={firmwareDiagnostics}
+                  jumpRequest={fwJumpRequest}
+                  onSelectTab={handleSelectFirmwareFile}
+                  onCloseTab={handleCloseFirmwareTab}
+                  onChangeContent={handleChangeFirmwareContent}
+                  onSaveFile={() => void handleSaveFirmwareFiles(false)}
+                  onCursorChange={(line, col) => setFwCursor({ line, col })}
+                />
 
-          <RightBoardAndPropsSidebar
-            selectedBlock={selectedBlock}
-            pinMappings={pinMappings}
-            highlightedPinId={highlightedPinId}
-            onSelectPin={handleSelectPin}
-            onUpdateBlockProperty={handleUpdateBlockProperty}
-            onUpdatePinPackage={handleUpdatePinPackage}
-          />
+                <BottomPanelAndStatusBar
+                  projectId={activeProject.id}
+                  workspaceMode="firmware"
+                  activeTab={bottomTab}
+                  onTabChange={setBottomTab}
+                  logs={logs}
+                  blocks={blocks}
+                  pinMappings={pinMappings}
+                  firmwareDiagnostics={firmwareDiagnostics}
+                  firmwareMemory={fwMemory}
+                  cursorInfo={fwCursor}
+                  statusMessage={statusMessage}
+                  targetShortLabel={currentBoard.shortLabel}
+                  isBuilding={isBuilding || fwIsUploading}
+                  onClearLogs={() => setLogs([])}
+                  onRunTerminalCommand={handleTerminalCommand}
+                  onJumpToDiagnostic={handleJumpToFirmwareLine}
+                />
+              </main>
+
+              <FirmwareOutlineSidebar
+                activeFile={activeFwFile}
+                cpuLabel={fwCpuLabel}
+                sysClkMHz={fwSysClkMHz}
+                sramSizeBytes={fwSramBytes}
+                memoryUsage={fwMemory}
+                serialPorts={fwSerialPorts}
+                selectedPort={fwSelectedPort}
+                selectedBaud={fwSelectedBaud}
+                binExists={fwBinExists}
+                isUploading={fwIsUploading}
+                onSelectPort={setFwSelectedPort}
+                onSelectBaud={setFwSelectedBaud}
+                onRefreshPorts={() => void loadFirmwarePorts(activeProject.id)}
+                onUploadFirmware={() => void handleUploadFirmware()}
+                onJumpToLine={handleJumpToFirmwareLine}
+              />
+            </>
+          )}
         </div>
 
         <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />

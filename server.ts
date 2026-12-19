@@ -12,19 +12,36 @@ import {
 } from './server/codegen.ts';
 import {
   createProject,
+  deleteFirmwareFile,
   getDb,
   getProjectById,
   getProjectCanvas,
   getWorkspaceRoot,
   listBuildJobs,
+  listFirmwareFiles,
   listProjects,
   recordBuildJob,
   saveProjectCanvas,
+  upsertFirmwareFile,
 } from './server/db.ts';
+import {
+  detectFirmwareLanguage,
+  extractSoCParams,
+  generateDefaultFirmwareFiles,
+  generateFallbackCsrHeader,
+  generateLinkerScript,
+  generateSocConfigHeader,
+  parseGccDiagnostics,
+  parseSizeOutput,
+  validateFirmwarePath,
+} from './server/firmware.ts';
 import type {
   BuildLogEntry,
   DepCheckItem,
   DepCheckReport,
+  FirmwareDiagnostic,
+  FirmwareFile,
+  FirmwareMemoryUsage,
   GeneratedFile,
   PinMapping,
   SchematicBlock,
@@ -409,6 +426,9 @@ function writeGeneratedArtifactsToSandbox(
 }
 
 function scanSerialPorts(): string[] {
+  if (IS_WINDOWS) {
+    return [];
+  }
   try {
     const entries = fs.readdirSync('/dev');
     return entries
@@ -417,6 +437,115 @@ function scanSerialPorts(): string[] {
   } catch {
     return [];
   }
+}
+
+async function scanSerialPortsAsync(): Promise<string[]> {
+  if (IS_WINDOWS) {
+    try {
+      const { stdout } = await execFileAsync(
+        'reg',
+        ['query', 'HKLM\\HARDWARE\\DEVICEMAP\\SERIALCOMM'],
+        { timeout: 5000, windowsHide: true },
+      );
+      const ports: string[] = [];
+      for (const line of stdout.split(/\r?\n/)) {
+        const m = /\sREG_SZ\s+(COM\d+)\s*$/i.exec(line);
+        if (m) ports.push(m[1].toUpperCase());
+      }
+      return Array.from(new Set(ports)).sort((a, b) => {
+        const na = parseInt(a.replace(/\D/g, ''), 10) || 0;
+        const nb = parseInt(b.replace(/\D/g, ''), 10) || 0;
+        return na - nb;
+      });
+    } catch {
+      return [];
+    }
+  }
+  return scanSerialPorts();
+}
+
+function getFirmwareDir(slug: string): string {
+  const safeSlug = sanitizeIdentifier(slug, 'project');
+  const projectDir = resolveSafeWorkspacePath(getWorkspaceRoot(), safeSlug);
+  const fwDir = resolveSafeWorkspacePath(projectDir, 'firmware');
+  fs.mkdirSync(fwDir, { recursive: true });
+  return fwDir;
+}
+
+function writeFirmwareFilesToDisk(slug: string, files: FirmwareFile[]): string {
+  const fwDir = getFirmwareDir(slug);
+  for (const file of files) {
+    const safeRel = validateFirmwarePath(file.path);
+    if (!safeRel) continue;
+    const dest = resolveSafeWorkspacePath(fwDir, ...safeRel.split('/'));
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, file.content, 'utf8');
+  }
+  return fwDir;
+}
+
+function findRealLitexCsrHeader(projectId: number, slug: string): { path: string; content: string } | null {
+  const safeSlug = sanitizeIdentifier(slug, 'project');
+  const projectDir = resolveSafeWorkspacePath(getWorkspaceRoot(), safeSlug);
+  const candidates = [
+    path.join(projectDir, 'build', 'sipeed_tang_nano_9k', 'software', 'include', 'generated', 'csr.h'),
+  ];
+  if (IS_WINDOWS) {
+    const homeDriveRoot = path.parse(os.homedir()).root;
+    candidates.push(
+      path.join(homeDriveRoot, 'ecs_b', `p${projectId}`, 'software', 'include', 'generated', 'csr.h'),
+      path.join(os.homedir(), '.eb', `p${projectId}`, 'software', 'include', 'generated', 'csr.h'),
+    );
+  }
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      try {
+        return { path: candidate, content: fs.readFileSync(candidate, 'utf8') };
+      } catch {
+        // ignore read failure
+      }
+    }
+  }
+  return null;
+}
+
+function ensureFirmwareSeeded(projectId: number): { files: FirmwareFile[]; usingRealCsr: boolean; fwDir: string } | null {
+  const canvas = getProjectCanvas(projectId);
+  if (!canvas) return null;
+  const realCsr = findRealLitexCsrHeader(projectId, canvas.project.slug);
+  let files = listFirmwareFiles(projectId);
+  if (files.length === 0) {
+    const defaults = generateDefaultFirmwareFiles(
+      canvas.project,
+      canvas.blocks,
+      canvas.pinMappings,
+      realCsr?.content ?? null,
+    );
+    for (const f of defaults) {
+      upsertFirmwareFile(projectId, f);
+    }
+    files = listFirmwareFiles(projectId);
+  }
+  const fwDir = writeFirmwareFilesToDisk(canvas.project.slug, files);
+  return { files, usingRealCsr: Boolean(realCsr), fwDir };
+}
+
+function resolveRiscvToolPair(): { gcc: string; objcopy: string; size: string } {
+  const gccCandidates = ['riscv-none-elf-gcc', 'riscv32-unknown-elf-gcc', 'riscv64-unknown-elf-gcc'];
+  const gcc = resolveExecutable(gccCandidates);
+  const gccBase = path.basename(gcc).toLowerCase();
+  const prefix = gccBase.startsWith('riscv-none-elf')
+    ? 'riscv-none-elf-'
+    : gccBase.startsWith('riscv32-unknown-elf')
+    ? 'riscv32-unknown-elf-'
+    : gccBase.startsWith('riscv64-unknown-elf')
+    ? 'riscv64-unknown-elf-'
+    : 'riscv-none-elf-';
+  return {
+    gcc,
+    objcopy: resolveExecutable([`${prefix}objcopy`]),
+    size: resolveExecutable([`${prefix}size`]),
+  };
 }
 
 async function startServer() {
@@ -516,7 +645,7 @@ async function startServer() {
   });
 
   // 4. Real Telemetry & Persisted Build History (no mocked UART replies)
-  app.get('/api/projects/:id/telemetry', (req, res) => {
+  app.get('/api/projects/:id/telemetry', async (req, res) => {
     const id = Number(req.params.id);
     const canvas = getProjectCanvas(id);
     if (!canvas) {
@@ -541,8 +670,9 @@ async function startServer() {
       'gateware',
       'sipeed_tang_nano_9k.fs',
     );
+    const serialPorts = await scanSerialPortsAsync();
     res.json({
-      serialPorts: scanSerialPorts(),
+      serialPorts,
       bitstreamExists: fs.existsSync(bitstreamPath),
       csrGenerated: Boolean(csrDescriptor),
       csrDescriptor,
@@ -1084,6 +1214,524 @@ async function startServer() {
         res.write(`${JSON.stringify({ type: 'done', status: 'failed', error: (err as Error).message })}\n`);
         res.end();
       }
+    }
+  });
+
+  // 7. Firmware SDK workspace endpoints (Vivado -> Xilinx SDK style sub-implementation)
+  app.get('/api/projects/:id/firmware/ports', async (_req, res) => {
+    const ports = await scanSerialPortsAsync();
+    res.json({ ports });
+  });
+
+  app.get('/api/projects/:id/firmware/files', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid project ID' });
+        return;
+      }
+      const seeded = ensureFirmwareSeeded(id);
+      if (!seeded) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      const elfPath = path.join(seeded.fwDir, 'build', 'firmware.elf');
+      const binPath = path.join(seeded.fwDir, 'build', 'firmware.bin');
+      res.json({
+        files: seeded.files,
+        usingRealCsr: seeded.usingRealCsr,
+        elfExists: fs.existsSync(elfPath),
+        binExists: fs.existsSync(binPath),
+        binSize: fs.existsSync(binPath) ? fs.statSync(binPath).size : 0,
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.put('/api/projects/:id/firmware/files', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const project = getProjectById(id);
+      if (!project) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      const body = req.body as { path?: string; content?: string; files?: Array<{ path: string; content: string }> };
+      const incoming = Array.isArray(body.files)
+        ? body.files
+        : typeof body.path === 'string' && typeof body.content === 'string'
+        ? [{ path: body.path, content: body.content }]
+        : [];
+      if (incoming.length === 0) {
+        res.status(400).json({ error: 'No firmware files provided' });
+        return;
+      }
+
+      const existingMap = new Map(listFirmwareFiles(id).map((f) => [f.path, f]));
+      const saved: FirmwareFile[] = [];
+      for (const item of incoming) {
+        const safePath = validateFirmwarePath(item.path);
+        if (!safePath) {
+          res.status(400).json({ error: `Invalid firmware file path: ${item.path}` });
+          return;
+        }
+        const existing = existingMap.get(safePath);
+        if (existing?.readonly) {
+          continue;
+        }
+        const fwFile: FirmwareFile = {
+          path: safePath,
+          language: detectFirmwareLanguage(safePath),
+          content: String(item.content ?? ''),
+          readonly: false,
+        };
+        upsertFirmwareFile(id, fwFile);
+        saved.push(fwFile);
+      }
+
+      writeFirmwareFilesToDisk(project.slug, saved);
+      res.json({ files: listFirmwareFiles(id), savedCount: saved.length });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/projects/:id/firmware/files', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const project = getProjectById(id);
+      if (!project) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      const rawPath = String(req.body?.path ?? req.query?.path ?? '');
+      const safePath = validateFirmwarePath(rawPath);
+      if (!safePath) {
+        res.status(400).json({ error: 'Invalid firmware file path' });
+        return;
+      }
+      const deleted = deleteFirmwareFile(id, safePath);
+      if (!deleted) {
+        res.status(404).json({ error: 'File not found or is read-only' });
+        return;
+      }
+      const fwDir = getFirmwareDir(project.slug);
+      const diskPath = resolveSafeWorkspacePath(fwDir, ...safePath.split('/'));
+      if (fs.existsSync(diskPath)) {
+        try {
+          fs.unlinkSync(diskPath);
+        } catch {
+          // ignore unlink error
+        }
+      }
+      res.json({ files: listFirmwareFiles(id) });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects/:id/firmware/sync', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const canvas = getProjectCanvas(id);
+      if (!canvas) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      ensureFirmwareSeeded(id);
+      const params = extractSoCParams(canvas.project, canvas.blocks, canvas.pinMappings);
+      const realCsr = findRealLitexCsrHeader(id, canvas.project.slug);
+
+      const syncedFiles: FirmwareFile[] = [
+        {
+          path: 'include/soc_config.h',
+          language: 'header',
+          content: generateSocConfigHeader(params),
+          readonly: true,
+        },
+        {
+          path: 'include/generated/csr.h',
+          language: 'header',
+          content: realCsr?.content ?? generateFallbackCsrHeader(params),
+          readonly: true,
+        },
+      ];
+      if (req.body?.updateLinker) {
+        syncedFiles.push({
+          path: 'linker.ld',
+          language: 'ld',
+          content: generateLinkerScript(params),
+          readonly: false,
+        });
+      }
+      for (const f of syncedFiles) {
+        upsertFirmwareFile(id, f);
+      }
+      writeFirmwareFilesToDisk(canvas.project.slug, syncedFiles);
+      res.json({
+        files: listFirmwareFiles(id),
+        usingRealCsr: Boolean(realCsr),
+        sourcePath: realCsr ? 'LiteX build output (generated/csr.h)' : 'Schematic CSR generator',
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects/:id/firmware/build', async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const canvas = getProjectCanvas(id);
+      if (!canvas) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      const seeded = ensureFirmwareSeeded(id);
+      if (!seeded) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+
+      res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders();
+
+      const now = () => new Date().toLocaleTimeString('en-US', { hour12: false });
+      let seq = 0;
+      const logs: BuildLogEntry[] = [];
+      const writeEvent = (payload: Record<string, unknown>) => {
+        if (!res.writableEnded) res.write(`${JSON.stringify(payload)}\n`);
+      };
+      const pushLog = (stream: BuildLogEntry['stream'], message: string) => {
+        const entry: BuildLogEntry = { id: `fw_${Date.now()}_${seq++}`, timestamp: now(), stream, message };
+        if (logs.length < 1000) logs.push(entry);
+        writeEvent({ type: 'log', entry });
+      };
+
+      const params = extractSoCParams(canvas.project, canvas.blocks, canvas.pinMappings);
+      const realCsr = findRealLitexCsrHeader(id, canvas.project.slug);
+      // Always sync latest include/soc_config.h and include/generated/csr.h before compiling
+      const syncSet: FirmwareFile[] = [
+        {
+          path: 'include/soc_config.h',
+          language: 'header',
+          content: generateSocConfigHeader(params),
+          readonly: true,
+        },
+        {
+          path: 'include/generated/csr.h',
+          language: 'header',
+          content: realCsr?.content ?? generateFallbackCsrHeader(params),
+          readonly: true,
+        },
+      ];
+      for (const f of syncSet) upsertFirmwareFile(id, f);
+      writeFirmwareFilesToDisk(canvas.project.slug, listFirmwareFiles(id));
+
+      const fwDir = seeded.fwDir;
+      const buildDir = path.join(fwDir, 'build');
+      fs.mkdirSync(buildDir, { recursive: true });
+      const elfPath = path.join(buildDir, 'firmware.elf');
+      const binPath = path.join(buildDir, 'firmware.bin');
+
+      const allFiles = listFirmwareFiles(id);
+      const sourceFiles = allFiles
+        .filter((f) => f.language === 'c' || f.language === 'asm')
+        .map((f) => f.path);
+
+      if (sourceFiles.length === 0) {
+        pushLog('stderr', 'No .c or .S source files found in firmware/ directory.');
+        writeEvent({ type: 'done', status: 'failed', diagnostics: [], elfExists: false, binExists: false, usingRealCsr: Boolean(realCsr) });
+        res.end();
+        return;
+      }
+
+      const env = buildToolchainEnv();
+      const tools = resolveRiscvToolPair();
+      pushLog('info', `[SDK] Compiling ${sourceFiles.join(', ')} (${params.march} / ilp32)`);
+      pushLog('info', `[SDK] CSR header: ${realCsr ? 'Real LiteX generated/csr.h' : 'Schematic fallback csr.h'}`);
+
+      const runStep = (cmd: string, args: string[]): Promise<{ code: number; combined: string }> =>
+        new Promise((resolve) => {
+          let combined = '';
+          let child: ReturnType<typeof spawn>;
+          try {
+            child = spawn(cmd, args, { cwd: fwDir, env, stdio: ['ignore', 'pipe', 'pipe'] });
+          } catch (err) {
+            resolve({ code: 127, combined: (err as Error).message });
+            return;
+          }
+          const pipeLines = (stream: NodeJS.ReadableStream | null, kind: 'stdout' | 'stderr') => {
+            if (!stream) return;
+            let rem = '';
+            stream.on('data', (chunk: Buffer) => {
+              const txt = chunk.toString('utf8');
+              combined += txt;
+              const lines = (rem + txt).split(/\r?\n/);
+              rem = lines.pop() ?? '';
+              for (const l of lines) {
+                if (l.trim()) pushLog(kind, l.trimEnd());
+              }
+            });
+            stream.on('end', () => {
+              if (rem.trim()) pushLog(kind, rem.trimEnd());
+            });
+          };
+          pipeLines(child.stdout, 'stdout');
+          pipeLines(child.stderr, 'stderr');
+          child.on('error', (err) => {
+            pushLog('stderr', `Failed to execute ${cmd}: ${err.message}`);
+            resolve({ code: 127, combined: err.message });
+          });
+          child.on('close', (code) => resolve({ code: code ?? 1, combined }));
+        });
+
+      const gccArgs = [
+        `-march=${params.march}`,
+        '-mabi=ilp32',
+        '-Os',
+        '-Wall',
+        '-Wextra',
+        '-ffreestanding',
+        '-nostdlib',
+        '-nostartfiles',
+        '-Iinclude',
+        '-Iinclude/generated',
+        ...sourceFiles,
+        '-o',
+        'build/firmware.elf',
+        '-T',
+        'linker.ld',
+        '-nostdlib',
+        '-nostartfiles',
+        '-lgcc',
+      ];
+      writeEvent({ type: 'phase', label: 'Compiling bare-metal firmware...' });
+      pushLog('info', `$ ${path.basename(tools.gcc)} ${gccArgs.join(' ')}`);
+      const gccRes = await runStep(tools.gcc, gccArgs);
+      const diagnostics: FirmwareDiagnostic[] = parseGccDiagnostics(gccRes.combined);
+
+      if (gccRes.code !== 0) {
+        pushLog('stderr', `Firmware compilation failed (exit code ${gccRes.code}).`);
+        recordBuildJob(id, 'firmware_build', 'failed', false, logs);
+        writeEvent({
+          type: 'done',
+          status: 'failed',
+          diagnostics,
+          elfExists: fs.existsSync(elfPath),
+          binExists: fs.existsSync(binPath),
+          usingRealCsr: Boolean(realCsr),
+          files: allFiles,
+        });
+        res.end();
+        return;
+      }
+
+      writeEvent({ type: 'phase', label: 'Generating firmware.bin...' });
+      const objArgs = ['-O', 'binary', 'build/firmware.elf', 'build/firmware.bin'];
+      pushLog('info', `$ ${path.basename(tools.objcopy)} ${objArgs.join(' ')}`);
+      const objRes = await runStep(tools.objcopy, objArgs);
+      if (objRes.code !== 0) {
+        pushLog('stderr', `objcopy failed (exit code ${objRes.code}).`);
+        recordBuildJob(id, 'firmware_build', 'failed', false, logs);
+        writeEvent({
+          type: 'done',
+          status: 'failed',
+          diagnostics,
+          elfExists: fs.existsSync(elfPath),
+          binExists: false,
+          usingRealCsr: Boolean(realCsr),
+          files: allFiles,
+        });
+        res.end();
+        return;
+      }
+
+      const binSize = fs.existsSync(binPath) ? fs.statSync(binPath).size : 0;
+      const sizeRes = await runStep(tools.size, ['build/firmware.elf']);
+      const memory: FirmwareMemoryUsage | undefined = parseSizeOutput(sizeRes.combined, params.sramSizeBytes, binSize);
+      if (memory) {
+        const pct = ((memory.totalUsed / Math.max(1, memory.sramSize)) * 100).toFixed(1);
+        pushLog(
+          memory.totalUsed > memory.sramSize ? 'warn' : 'success',
+          `[SDK] firmware.bin ready (${binSize} B) | SRAM used: ${memory.totalUsed} / ${memory.sramSize} B (${pct}%)`,
+        );
+      } else {
+        pushLog('success', `[SDK] firmware.bin ready (${binSize} B).`);
+      }
+
+      recordBuildJob(id, 'firmware_build', 'succeeded', false, logs);
+      writeEvent({
+        type: 'done',
+        status: 'succeeded',
+        memory,
+        diagnostics,
+        elfExists: fs.existsSync(elfPath),
+        binExists: fs.existsSync(binPath),
+        usingRealCsr: Boolean(realCsr),
+        files: allFiles,
+      });
+      res.end();
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(500).json({ error: (err as Error).message });
+      } else if (!res.writableEnded) {
+        res.write(`${JSON.stringify({ type: 'done', status: 'failed', diagnostics: [] })}\n`);
+        res.end();
+      }
+    }
+  });
+
+  app.post('/api/projects/:id/firmware/upload', async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const canvas = getProjectCanvas(id);
+      if (!canvas) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      const port = String(req.body?.port ?? '').trim();
+      const baud = Math.max(1200, Math.min(2000000, Number(req.body?.baud ?? 115200) || 115200));
+      if (!/^(COM\d+|\/dev\/[a-zA-Z0-9._-]+)$/.test(port)) {
+        res.status(400).json({ error: 'Invalid serial port. Example: COM10 or /dev/ttyUSB0' });
+        return;
+      }
+
+      const fwDir = getFirmwareDir(canvas.project.slug);
+      const binPath = path.join(fwDir, 'build', 'firmware.bin');
+      if (!fs.existsSync(binPath)) {
+        res.status(422).json({ error: 'build/firmware.bin not found. Build Firmware first.' });
+        return;
+      }
+
+      res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders();
+
+      const now = () => new Date().toLocaleTimeString('en-US', { hour12: false });
+      let seq = 0;
+      const writeEvent = (payload: Record<string, unknown>) => {
+        if (!res.writableEnded) res.write(`${JSON.stringify(payload)}\n`);
+      };
+      const pushLog = (stream: BuildLogEntry['stream'], message: string) => {
+        writeEvent({
+          type: 'log',
+          entry: { id: `up_${Date.now()}_${seq++}`, timestamp: now(), stream, message },
+        });
+      };
+
+      const env = buildToolchainEnv();
+      const pythonBin = resolveExecutable(getPythonCandidates());
+      const litexTermCandidate = resolveExecutable(['litex_term']);
+      const useDirectTerm = path.isAbsolute(litexTermCandidate) && fs.existsSync(litexTermCandidate);
+
+      const cmd = useDirectTerm ? litexTermCandidate : pythonBin;
+      const args = useDirectTerm
+        ? ['--kernel', binPath, '--speed', String(baud), '--no-ident', '--safe', port]
+        : ['-m', 'litex.tools.litex_term', '--kernel', binPath, '--speed', String(baud), '--no-ident', '--safe', port];
+
+      writeEvent({ type: 'phase', label: `Uploading firmware via ${port} @ ${baud}...` });
+      pushLog('info', `[UART Upload] Close MobaXterm/PuTTY on ${port}, then press reset button S2 (Pin 3) on Tang Nano 9K.`);
+      pushLog('info', `$ ${path.basename(cmd)} ${args.join(' ')}`);
+
+      let activeProc: ReturnType<typeof spawn> | null = null;
+      res.on('close', () => {
+        if (!res.writableEnded && activeProc && !activeProc.killed) {
+          try {
+            activeProc.kill('SIGTERM');
+          } catch {
+            // ignore kill error
+          }
+        }
+      });
+
+      const code = await new Promise<number>((resolve) => {
+        const child = spawn(cmd, args, {
+          cwd: fwDir,
+          env: { ...env, PYTHONUNBUFFERED: '1' },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        activeProc = child;
+        const timer = setTimeout(() => {
+          pushLog('warn', 'litex_term timed out after 45s. Close other serial terminals and retry.');
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            // ignore
+          }
+        }, 45_000);
+        const attach = (stream: NodeJS.ReadableStream | null, kind: 'stdout' | 'stderr') => {
+          if (!stream) return;
+          let rem = '';
+          stream.on('data', (chunk: Buffer) => {
+            const lines = (rem + chunk.toString('utf8')).split(/\r?\n/);
+            rem = lines.pop() ?? '';
+            for (const l of lines) {
+              if (l.trim()) pushLog(kind, l.trimEnd());
+            }
+          });
+          stream.on('end', () => {
+            if (rem.trim()) pushLog(kind, rem.trimEnd());
+          });
+        };
+        attach(child.stdout, 'stdout');
+        attach(child.stderr, 'stderr');
+        child.on('error', (err) => {
+          clearTimeout(timer);
+          pushLog('stderr', `Failed to start litex_term: ${err.message}`);
+          resolve(127);
+        });
+        child.on('close', (exitCode) => {
+          clearTimeout(timer);
+          resolve(exitCode ?? 1);
+        });
+      });
+
+      if (code === 0) {
+        pushLog('success', `Firmware uploaded over ${port}.`);
+        writeEvent({ type: 'done', status: 'succeeded' });
+      } else {
+        pushLog('stderr', `litex_term exited with code ${code}.`);
+        writeEvent({ type: 'done', status: 'failed' });
+      }
+      res.end();
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(500).json({ error: (err as Error).message });
+      } else if (!res.writableEnded) {
+        res.write(`${JSON.stringify({ type: 'done', status: 'failed' })}\n`);
+        res.end();
+      }
+    }
+  });
+
+  app.get('/api/projects/:id/firmware/download/:kind', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const kind = req.params.kind === 'elf' ? 'elf' : 'bin';
+      const project = getProjectById(id);
+      if (!project) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      const fwDir = getFirmwareDir(project.slug);
+      const target = resolveSafeWorkspacePath(fwDir, 'build', `firmware.${kind}`);
+      if (!fs.existsSync(target)) {
+        res.status(404).json({ error: `firmware.${kind} not found. Run Build Firmware first.` });
+        return;
+      }
+      const safeSlug = sanitizeIdentifier(project.slug, 'project');
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeSlug}_firmware.${kind}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.sendFile(target);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
     }
   });
 

@@ -151,3 +151,44 @@ export interface LibraryCatalogItem {
   badgeText?: string;
   bodyLines?: string[];
 }
+
+export type WorkspaceMode = 'soc' | 'firmware';
+
+export type FirmwareLanguage = 'c' | 'header' | 'asm' | 'ld' | 'makefile' | 'text';
+
+export interface FirmwareFile {
+  path: string;
+  language: FirmwareLanguage;
+  content: string;
+  readonly: boolean;
+  updatedAt?: string;
+}
+
+export interface FirmwareDiagnostic {
+  severity: 'error' | 'warning' | 'info';
+  source: 'lint' | 'gcc';
+  file: string;
+  line: number;
+  column?: number;
+  code: string;
+  message: string;
+}
+
+export interface FirmwareMemoryUsage {
+  text: number;
+  data: number;
+  bss: number;
+  totalUsed: number;
+  sramSize: number;
+  binSize: number;
+}
+
+export interface FirmwareBuildResult {
+  status: 'succeeded' | 'failed';
+  memory?: FirmwareMemoryUsage;
+  diagnostics: FirmwareDiagnostic[];
+  elfExists: boolean;
+  binExists: boolean;
+  usingRealCsr: boolean;
+}
+

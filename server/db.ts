@@ -4,6 +4,7 @@ import path from 'node:path';
 import { createDefaultPresetCanvas } from '../src/lib/defaultProject.ts';
 import type {
   BuildLogEntry,
+  FirmwareFile,
   PinMapping,
   Project,
   ProjectCanvasPayload,
@@ -103,6 +104,16 @@ export function getDb(): DatabaseSync {
       stream TEXT NOT NULL,
       message TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS firmware_files (
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      path TEXT NOT NULL,
+      language TEXT NOT NULL,
+      content TEXT NOT NULL,
+      readonly INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (project_id, path)
     );
   `);
 
@@ -461,3 +472,51 @@ export function listBuildJobs(projectId: number): Array<{
     logCount: r.log_count,
   }));
 }
+
+export function listFirmwareFiles(projectId: number): FirmwareFile[] {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT path, language, content, readonly, updated_at
+       FROM firmware_files
+       WHERE project_id = ?
+       ORDER BY path ASC`,
+    )
+    .all(projectId) as Array<{
+    path: string;
+    language: string;
+    content: string;
+    readonly: number;
+    updated_at: string;
+  }>;
+
+  return rows.map((r) => ({
+    path: r.path,
+    language: r.language as FirmwareFile['language'],
+    content: r.content,
+    readonly: Boolean(r.readonly),
+    updatedAt: r.updated_at,
+  }));
+}
+
+export function upsertFirmwareFile(projectId: number, file: FirmwareFile): void {
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO firmware_files (project_id, path, language, content, readonly, updated_at)
+     VALUES (?, ?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(project_id, path) DO UPDATE SET
+       language = excluded.language,
+       content = excluded.content,
+       readonly = excluded.readonly,
+       updated_at = datetime('now')`,
+  ).run(projectId, file.path, file.language, file.content, file.readonly ? 1 : 0);
+}
+
+export function deleteFirmwareFile(projectId: number, filePath: string): boolean {
+  const db = getDb();
+  const info = db
+    .prepare(`DELETE FROM firmware_files WHERE project_id = ? AND path = ? AND readonly = 0`)
+    .run(projectId, filePath);
+  return Number(info.changes) > 0;
+}
+
