@@ -3,25 +3,47 @@ export type BlockCategory = 'core' | 'memory' | 'peripheral' | 'custom_csr' | 'i
 export type BlockType =
   | 'picorv32'
   | 'vexriscv'
+  | 'serv'
+  | 'femtorv'
   | 'crg_pll'
   | 'wishbone_bus'
+  | 'identifier'
+  | 'watchdog'
   | 'memory_map'
   | 'integrated_rom'
   | 'integrated_sram'
   | 'spi_flash_xip'
   | 'hyperram'
+  | 'spi_sdcard'
   | 'uart'
+  | 'uart_aux'
   | 'timer'
   | 'pwm'
   | 'gpio_out'
   | 'gpio_in'
+  | 'gpio_bidir'
   | 'spi_master'
+  | 'spi_slave'
   | 'i2c_master'
+  | 'i2c_slave'
+  | 'i2s_audio'
+  | 'hdmi_video'
+  | 'ws2812'
+  | 'rgb_led'
+  | 'encoder'
+  | 'freq_meter'
+  | 'buzzer'
+  | 'servo'
   | 'csr_storage'
   | 'csr_status'
+  | 'csr_event'
+  | 'dna_id'
+  | 'jtagbone'
   | 'tang_nano_pin'
   | 'led'
-  | 'button';
+  | 'button'
+  | 'pmod_8'
+  | 'uart_bridge';
 
 export type HeaderColor = 'yellow' | 'blue' | 'purple' | 'green' | 'orange';
 
@@ -75,7 +97,7 @@ export interface PinMapping {
   direction: 'out' | 'in' | 'inout';
   side: 'left' | 'right';
   boardY: number;
-  iconKind: 'uart' | 'pwm' | 'led' | 'gpio';
+  iconKind: 'uart' | 'pwm' | 'led' | 'gpio' | 'spi' | 'i2c' | 'irq';
 }
 
 export interface Project {
@@ -191,4 +213,84 @@ export interface FirmwareBuildResult {
   binExists: boolean;
   usingRealCsr: boolean;
 }
+
+export interface WishboneBusConfig {
+  autoFit: boolean;
+  padding: number;
+  manualLength: number | null;
+}
+
+export interface WishboneBusMetrics {
+  startX: number;
+  endX: number;
+  currentLength: number;
+  compactStart: number;
+  compactEnd: number;
+  compactLength: number;
+  attachedPorts: number;
+}
+
+export interface SerialPortInfo {
+  port: string;
+  description?: string;
+  hwid?: string;
+  isFpgaLikely?: boolean;
+}
+
+export type BuildCacheStage = 'cached' | 'pack' | 'pnr_pack' | 'full';
+
+export type StageReadiness = 'ready' | 'pending' | 'changed' | 'missing';
+
+export interface BuildCacheStatus {
+  hasCache: boolean;
+  lastStage: BuildCacheStage | null;
+  lastDurationSec: number | null;
+  updatedAt: string | null;
+  nextStage: BuildCacheStage;
+  nextReason: string;
+  stages: {
+    rtl: StageReadiness;
+    synthesis: StageReadiness;
+    pnr: StageReadiness;
+    bitstream: StageReadiness;
+  };
+  bitstreamSize: number;
+}
+
+export type ProjectPresetId =
+  | 'picorv32'
+  | 'vexriscv'
+  | 'hdmi_console'
+  | 'maker_sensors'
+  | 'robotics_motion'
+  | 'audio_comms'
+  | 'ultra_compact_serv'
+  | 'full_lab_vexriscv';
+
+export interface ProjectPresetInfo {
+  id: ProjectPresetId;
+  label: string;
+  shortLabel: string;
+  cpu: 'picorv32' | 'vexriscv' | 'serv' | 'femtorv';
+  sysClkHz: number;
+  description: string;
+  highlights: string[];
+  suggestedSlug: string;
+}
+
+export type VersionScope = 'soc' | 'firmware';
+
+export interface ProjectVersion {
+  id: number;
+  projectId: number;
+  scope: VersionScope;
+  versionTag: string;
+  label: string;
+  note: string;
+  fileName: string;
+  itemCount: number;
+  createdAt: string;
+  fileExists?: boolean;
+}
+
 

@@ -5,27 +5,123 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   FileText,
   RefreshCw,
   Terminal,
   Trash2,
 } from 'lucide-react';
 import type {
+  BuildCacheStage,
+  BuildCacheStatus,
   BuildLogEntry,
   FirmwareDiagnostic,
   FirmwareMemoryUsage,
   PinMapping,
   SchematicBlock,
+  StageReadiness,
   WorkspaceMode,
 } from '../types/soc.ts';
 import { estimateResources } from '../lib/defaultProject.ts';
 
+function formatCacheStageShort(stage: BuildCacheStage): string {
+  switch (stage) {
+    case 'cached':
+      return 'Up to date';
+    case 'pack':
+      return 'Next Pack';
+    case 'pnr_pack':
+      return 'Next PnR+Pack';
+    default:
+      return 'Full build';
+  }
+}
+
+function formatCacheLastLabel(stage: BuildCacheStage): string {
+  switch (stage) {
+    case 'cached':
+      return 'Cached (up to date)';
+    case 'pack':
+      return 'Pack (.fs)';
+    case 'pnr_pack':
+      return 'PnR + Pack';
+    default:
+      return 'Full build';
+  }
+}
+
+function getStageIndicator(state: StageReadiness): {
+  label: string;
+  className: string;
+  Icon: typeof CheckCircle2;
+} {
+  if (state === 'ready') {
+    return { label: 'Ready', className: 'text-emerald-700', Icon: CheckCircle2 };
+  }
+  if (state === 'changed') {
+    return { label: 'Changed', className: 'text-amber-700', Icon: RefreshCw };
+  }
+  if (state === 'missing') {
+    return { label: 'Missing', className: 'text-amber-700', Icon: RefreshCw };
+  }
+  return { label: 'Pending', className: 'text-slate-400', Icon: Clock };
+}
+
 export type BottomTab = 'output' | 'terminal' | 'problems' | 'telemetry';
+
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;]*m/g;
+
+function getTerminalLogClass(entry: BuildLogEntry): string {
+  const msg = entry.message.replace(ANSI_ESCAPE_RE, '').trim();
+
+  if (entry.stream === 'success') return 'text-emerald-600 font-medium';
+  if (entry.stream === 'warn') return 'text-orange-600';
+
+  const hasZeroErrors = /\b0\s+errors?\b/i.test(msg);
+  const isError =
+    !hasZeroErrors &&
+    (/^(?:error|fatal|traceback|exception|segmentation fault)\b/i.test(msg) ||
+      /:\s*(?:error|fatal error):/i.test(msg) ||
+      /\b(?:failed|failure|timed out|exited with code [1-9]|toolchain missing|undefined reference|permission denied|no such file)\b/i.test(
+        msg,
+      ) ||
+      /\[(?:error|fatal|toolchain missing)\]/i.test(msg));
+  if (isError) return 'text-red-600';
+
+  const isWarning =
+    /^(?:warning|warn)\b/i.test(msg) ||
+    /:\s*warning:/i.test(msg) ||
+    /\bwarning:/i.test(msg) ||
+    /\[(?:warn|warning)\]/i.test(msg);
+  if (isWarning) return 'text-orange-600';
+
+  const isSuccess =
+    /\b(?:succeeded|success|complete|completed|finished normally|liftoff!|passed|verified)\b/i.test(
+      msg,
+    ) ||
+    /\(pass\s+at\s+/i.test(msg) ||
+    /\[litex-term\]\s*done\.?$/i.test(msg);
+  if (isSuccess) return 'text-emerald-600 font-medium';
+
+  if (entry.stream === 'info') return 'text-blue-600';
+
+  if (
+    /^info\s*:/i.test(msg) ||
+    /^\[(?:info|sdk|bus|probe|wire|workspace|windows|litex-term|cache|version)\]/i.test(msg)
+  ) {
+    return 'text-blue-600';
+  }
+
+  if (entry.stream === 'stderr') return 'text-red-600';
+
+  return 'text-slate-700';
+}
 
 interface TelemetryData {
   serialPorts: string[];
   bitstreamExists: boolean;
   csrGenerated: boolean;
+  buildCache?: BuildCacheStatus | null;
   recentBuilds: Array<{
     id: number;
     mode: string;
@@ -45,6 +141,7 @@ interface BottomPanelAndStatusBarProps {
   pinMappings: PinMapping[];
   firmwareDiagnostics?: FirmwareDiagnostic[];
   firmwareMemory?: FirmwareMemoryUsage | null;
+  sramBaseHex?: string;
   cursorInfo?: { line: number; col: number };
   statusMessage: string;
   targetShortLabel: string;
@@ -52,6 +149,7 @@ interface BottomPanelAndStatusBarProps {
   onClearLogs: () => void;
   onRunTerminalCommand: (cmd: string) => void;
   onJumpToDiagnostic?: (file: string, line: number) => void;
+  buildCacheStatus?: BuildCacheStatus | null;
 }
 
 export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = ({
@@ -64,6 +162,7 @@ export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = (
   pinMappings,
   firmwareDiagnostics = [],
   firmwareMemory = null,
+  sramBaseHex = '0x01000000',
   cursorInfo,
   statusMessage,
   targetShortLabel,
@@ -71,6 +170,7 @@ export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = (
   onClearLogs,
   onRunTerminalCommand,
   onJumpToDiagnostic,
+  buildCacheStatus = null,
 }) => {
   const [cmdInput, setCmdInput] = useState('');
   const [telemetry, setTelemetry] = useState<TelemetryData | null>(null);
@@ -196,7 +296,13 @@ export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = (
 
   // Real-time Design Rule Check (DRC)
   const drcIssues: { severity: 'warn' | 'error'; code: string; message: string }[] = [];
-  const hasCpu = blocks.some((b) => b.blockType === 'picorv32' || b.blockType === 'vexriscv');
+  const hasCpu = blocks.some(
+    (b) =>
+      b.blockType === 'picorv32' ||
+      b.blockType === 'vexriscv' ||
+      b.blockType === 'serv' ||
+      b.blockType === 'femtorv',
+  );
   const hasCrg = blocks.some((b) => b.blockType === 'crg_pll');
   if (!hasCpu) {
     drcIssues.push({
@@ -354,18 +460,7 @@ export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = (
         {activeTab === 'terminal' && (
           <div className="font-mono-tech text-[11.5px] leading-[1.6] space-y-0.5">
             {logs.map((entry) => (
-              <div
-                key={entry.id}
-                className={
-                  entry.stream === 'stderr'
-                    ? 'text-red-600'
-                    : entry.stream === 'warn'
-                    ? 'text-amber-700'
-                    : entry.stream === 'success'
-                    ? 'text-emerald-700 font-medium'
-                    : 'text-slate-700'
-                }
-              >
+              <div key={entry.id} className={getTerminalLogClass(entry)}>
                 {entry.message}
               </div>
             ))}
@@ -413,7 +508,7 @@ export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = (
                 <div className="font-mono-tech text-[11.5px] space-y-0.5 text-slate-600">
                   <div>Compiler: riscv-none-elf-gcc (-Os)</div>
                   <div>Loader: litex_term (UART 115200)</div>
-                  <div>Origin: 0x10000000 (SRAM boot)</div>
+                  <div>Origin: {sramBaseHex} (SRAM boot)</div>
                 </div>
               </div>
             </div>
@@ -506,54 +601,117 @@ export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = (
           )
         )}
 
-        {activeTab === 'telemetry' && (
-          <div className="grid grid-cols-[280px_1fr] gap-4 text-[11.5px]">
-            <div className="space-y-1.5 border-r border-slate-100 pr-3 font-mono-tech">
-              <div style={{ fontFamily: 'var(--font-sans)' }} className="font-semibold text-slate-800">
-                Host Hardware &amp; Workspace Status
+        {activeTab === 'telemetry' && (() => {
+          const activeCache = telemetry?.buildCache ?? buildCacheStatus;
+          return (
+            <div className="grid grid-cols-[240px_280px_1fr] gap-4 text-[11.5px]">
+              <div className="space-y-1.5 border-r border-slate-100 pr-3 font-mono-tech">
+                <div style={{ fontFamily: 'var(--font-sans)' }} className="font-semibold text-slate-800">
+                  Host Hardware &amp; Workspace Status
+                </div>
+                <div className="text-slate-600">
+                  USB/UART Ports:{' '}
+                  {telemetry?.serialPorts.length
+                    ? telemetry.serialPorts.join(', ')
+                    : 'None detected (/dev/ttyUSB*)'}
+                </div>
+                <div className="text-slate-600">
+                  CSR Map (csr.json): {telemetry?.csrGenerated ? 'Generated on disk' : 'Not yet generated'}
+                </div>
+                <div className="text-slate-600">
+                  Bitstream (.fs): {telemetry?.bitstreamExists ? 'Ready for JTAG flash' : 'Not built yet'}
+                </div>
               </div>
-              <div className="text-slate-600">
-                USB/UART Ports:{' '}
-                {telemetry?.serialPorts.length
-                  ? telemetry.serialPorts.join(', ')
-                  : 'None detected (/dev/ttyUSB*)'}
-              </div>
-              <div className="text-slate-600">
-                CSR Map (csr.json): {telemetry?.csrGenerated ? 'Generated on disk' : 'Not yet generated'}
-              </div>
-              <div className="text-slate-600">
-                Bitstream (.fs): {telemetry?.bitstreamExists ? 'Ready for JTAG flash' : 'Not built yet'}
-              </div>
-            </div>
-            <div className="flex flex-col font-mono-tech">
-              <div style={{ fontFamily: 'var(--font-sans)' }} className="font-semibold text-slate-800 mb-1">
-                Persisted SQLite Build Jobs
-              </div>
-              {telemetry && telemetry.recentBuilds.length > 0 ? (
-                <div className="space-y-0.5 text-slate-600">
-                  {telemetry.recentBuilds.slice(0, 4).map((job) => (
-                    <div key={job.id} className="flex items-center justify-between">
-                      <span>
-                        #{job.id} {job.mode}
-                      </span>
-                      <span
-                        className={
-                          job.status === 'succeeded' ? 'text-emerald-700' : 'text-red-600'
-                        }
-                      >
-                        {job.status} ({job.logCount} lines) · {job.createdAt}
-                      </span>
+              <div className="space-y-1 border-r border-slate-100 pr-3 font-mono-tech">
+                <div style={{ fontFamily: 'var(--font-sans)' }} className="font-semibold text-slate-800">
+                  Incremental Build Pipeline
+                </div>
+                {activeCache ? (
+                  <>
+                    <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[11px]">
+                      {(
+                        [
+                          ['RTL', activeCache.stages.rtl],
+                          ['Yosys Synth', activeCache.stages.synthesis],
+                          ['nextpnr PnR', activeCache.stages.pnr],
+                          ['Bitstream .fs', activeCache.stages.bitstream],
+                        ] as const
+                      ).map(([label, state]) => {
+                        const info = getStageIndicator(state);
+                        const StageIcon = info.Icon;
+                        return (
+                          <div key={label} className={`flex items-center gap-1 ${info.className}`}>
+                            <StageIcon className="w-3 h-3 shrink-0" />
+                            <span className="truncate">{label}</span>
+                          </div>
+                        );
+                      })}
                     </div>
-                  ))}
+                    <div className="text-[11px] text-slate-600 pt-0.5 truncate">
+                      <span className="text-slate-400">Last:</span>{' '}
+                      {activeCache.lastStage
+                        ? `${formatCacheLastLabel(activeCache.lastStage)}${
+                            activeCache.lastDurationSec !== null
+                              ? ` (${Math.round(activeCache.lastDurationSec)}s)`
+                              : ''
+                          }`
+                        : 'None yet'}
+                    </div>
+                    <div
+                      className={`text-[11px] truncate ${
+                        activeCache.nextStage === 'cached'
+                          ? 'text-emerald-700'
+                          : activeCache.nextStage === 'full'
+                          ? 'text-slate-700'
+                          : 'text-amber-700'
+                      }`}
+                    >
+                      <span className="text-slate-400">Next:</span>{' '}
+                      {formatCacheStageShort(activeCache.nextStage)}
+                    </div>
+                    {activeCache.nextReason && (
+                      <div
+                        style={{ fontFamily: 'var(--font-sans)' }}
+                        className="text-[10.5px] text-slate-500 leading-snug line-clamp-2"
+                      >
+                        {activeCache.nextReason}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="text-slate-400">No cache status available yet.</div>
+                )}
+              </div>
+              <div className="flex flex-col font-mono-tech">
+                <div style={{ fontFamily: 'var(--font-sans)' }} className="font-semibold text-slate-800 mb-1">
+                  Persisted SQLite Build Jobs
                 </div>
-              ) : (
-                <div className="text-slate-400">
-                  No build jobs recorded in SQLite yet. Run Build SoC or Generate Python Script.
-                </div>
-              )}
+                {telemetry && telemetry.recentBuilds.length > 0 ? (
+                  <div className="space-y-0.5 text-slate-600">
+                    {telemetry.recentBuilds.slice(0, 4).map((job) => (
+                      <div key={job.id} className="flex items-center justify-between">
+                        <span>
+                          #{job.id} {job.mode}
+                        </span>
+                        <span
+                          className={
+                            job.status === 'succeeded' ? 'text-emerald-700' : 'text-red-600'
+                          }
+                        >
+                          {job.status} ({job.logCount} lines) · {job.createdAt}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-slate-400">
+                    No build jobs recorded in SQLite yet. Run Build SoC or Generate Python Script.
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
       </div>
 
       {/* Bottom Status Bar */}
@@ -570,6 +728,25 @@ export const BottomPanelAndStatusBar: React.FC<BottomPanelAndStatusBarProps> = (
           </span>
         </div>
         <div className="flex items-center gap-2.5 shrink-0">
+          {workspaceMode === 'soc' && buildCacheStatus && (
+            <>
+              <button
+                type="button"
+                onClick={() => onTabChange('telemetry')}
+                title={buildCacheStatus.nextReason || 'View incremental build pipeline status'}
+                className={`hover:underline cursor-pointer ${
+                  buildCacheStatus.nextStage === 'cached'
+                    ? 'text-emerald-700 font-medium'
+                    : buildCacheStatus.nextStage === 'full'
+                    ? 'text-slate-600'
+                    : 'text-amber-700 font-medium'
+                }`}
+              >
+                Cache: {formatCacheStageShort(buildCacheStatus.nextStage)}
+              </button>
+              <span className="text-slate-300">|</span>
+            </>
+          )}
           {workspaceMode === 'firmware' && cursorInfo && (
             <>
               <span>Ln {cursorInfo.line}, Col {cursorInfo.col}</span>

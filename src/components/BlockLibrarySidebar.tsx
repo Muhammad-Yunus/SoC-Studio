@@ -5,6 +5,7 @@ import {
   ArrowLeftToLine,
   ArrowRightLeft,
   ArrowRightToLine,
+  Bell,
   ChevronDown,
   ChevronRight,
   CircleDot,
@@ -12,15 +13,29 @@ import {
   Database,
   FileCheck2,
   FileSpreadsheet,
+  Fingerprint,
+  Gauge,
+  Grid2x2,
   HardDrive,
   Hash,
   Lightbulb,
   MemoryStick,
+  Monitor,
+  MoveHorizontal,
+  Music,
   Network,
+  Palette,
   PanelLeftClose,
+  Plug,
+  Radio,
   Repeat,
+  RotateCw,
   Search,
+  ShieldAlert,
+  Sparkles,
+  Tag,
   Timer,
+  Volume2,
   Waves,
   X,
 } from 'lucide-react';
@@ -37,11 +52,17 @@ export function renderCatalogIcon(blockType: BlockType, className = 'w-3.5 h-3.5
   switch (blockType) {
     case 'picorv32':
     case 'vexriscv':
+    case 'serv':
+    case 'femtorv':
       return <Cpu className={`${className} text-[#2563EB]`} />;
     case 'crg_pll':
       return <Activity className={`${className} text-[#D97706]`} />;
     case 'wishbone_bus':
       return <Network className={`${className} text-[#2563EB]`} />;
+    case 'identifier':
+      return <Tag className={`${className} text-[#D97706]`} />;
+    case 'watchdog':
+      return <ShieldAlert className={`${className} text-[#D97706]`} />;
     case 'integrated_rom':
     case 'memory_map':
       return <Database className={`${className} text-[#7C3AED]`} />;
@@ -49,8 +70,10 @@ export function renderCatalogIcon(blockType: BlockType, className = 'w-3.5 h-3.5
       return <MemoryStick className={`${className} text-[#7C3AED]`} />;
     case 'spi_flash_xip':
     case 'hyperram':
+    case 'spi_sdcard':
       return <HardDrive className={`${className} text-[#7C3AED]`} />;
     case 'uart':
+    case 'uart_aux':
       return <ArrowLeftRight className={`${className} text-[#059669]`} />;
     case 'timer':
       return <Timer className={`${className} text-[#059669]`} />;
@@ -60,20 +83,50 @@ export function renderCatalogIcon(blockType: BlockType, className = 'w-3.5 h-3.5
       return <ArrowRightToLine className={`${className} text-[#059669]`} />;
     case 'gpio_in':
       return <ArrowLeftToLine className={`${className} text-[#059669]`} />;
+    case 'gpio_bidir':
+      return <MoveHorizontal className={`${className} text-[#059669]`} />;
     case 'spi_master':
+    case 'spi_slave':
       return <ArrowRightLeft className={`${className} text-[#059669]`} />;
     case 'i2c_master':
+    case 'i2c_slave':
       return <Repeat className={`${className} text-[#059669]`} />;
+    case 'i2s_audio':
+      return <Music className={`${className} text-[#059669]`} />;
+    case 'hdmi_video':
+      return <Monitor className={`${className} text-[#059669]`} />;
+    case 'ws2812':
+      return <Sparkles className={`${className} text-[#059669]`} />;
+    case 'rgb_led':
+      return <Palette className={`${className} text-[#059669]`} />;
+    case 'encoder':
+      return <RotateCw className={`${className} text-[#059669]`} />;
+    case 'freq_meter':
+      return <Gauge className={`${className} text-[#059669]`} />;
+    case 'buzzer':
+      return <Volume2 className={`${className} text-[#059669]`} />;
+    case 'servo':
+      return <Activity className={`${className} text-[#059669]`} />;
     case 'csr_storage':
       return <FileSpreadsheet className={`${className} text-[#D97706]`} />;
     case 'csr_status':
       return <FileCheck2 className={`${className} text-[#D97706]`} />;
+    case 'csr_event':
+      return <Bell className={`${className} text-[#D97706]`} />;
+    case 'dna_id':
+      return <Fingerprint className={`${className} text-[#D97706]`} />;
+    case 'jtagbone':
+      return <Plug className={`${className} text-[#EA580C]`} />;
     case 'tang_nano_pin':
       return <Hash className={`${className} text-[#EA580C]`} />;
     case 'led':
       return <Lightbulb className={`${className} text-[#EA580C]`} />;
     case 'button':
       return <CircleDot className={`${className} text-[#EA580C]`} />;
+    case 'pmod_8':
+      return <Grid2x2 className={`${className} text-[#EA580C]`} />;
+    case 'uart_bridge':
+      return <Radio className={`${className} text-[#EA580C]`} />;
     default:
       return <Cpu className={`${className} text-slate-600`} />;
   }
@@ -176,7 +229,8 @@ export const BlockLibrarySidebar: React.FC<BlockLibrarySidebarProps> = ({
               item.category === cat.id &&
               (!normalizedFilter ||
                 item.label.toLowerCase().includes(normalizedFilter) ||
-                item.blockType.toLowerCase().includes(normalizedFilter)),
+                item.blockType.toLowerCase().includes(normalizedFilter) ||
+                item.description.toLowerCase().includes(normalizedFilter)),
           );
           if (normalizedFilter && items.length === 0) return null;
 

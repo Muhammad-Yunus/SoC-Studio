@@ -33,6 +33,148 @@ export function detectFirmwareLanguage(filePath: string): FirmwareLanguage {
   return 'text';
 }
 
+export interface ParsedLitexMemoryMap {
+  romBaseHex?: string;
+  romSizeBytes?: number;
+  sramBaseHex?: string;
+  sramSizeBytes?: number;
+  csrBaseHex?: string;
+  csrBases: Record<string, string>;
+}
+
+function normalizeHex8(raw: string): string {
+  const cleaned = raw.trim().replace(/[uUlL]+$/g, '');
+  const val = parseInt(cleaned, 16);
+  if (!Number.isFinite(val) || val < 0) return cleaned;
+  return `0x${val.toString(16).toUpperCase().padStart(8, '0')}`;
+}
+
+function parseHexOrDec(raw: string): number | undefined {
+  const cleaned = raw.trim().replace(/[uUlL]+$/g, '');
+  if (/^0x[0-9a-fA-F]+$/.test(cleaned)) {
+    const v = parseInt(cleaned, 16);
+    return Number.isFinite(v) ? v : undefined;
+  }
+  if (/^[0-9]+$/.test(cleaned)) {
+    const v = parseInt(cleaned, 10);
+    return Number.isFinite(v) ? v : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Parses real LiteX build outputs (mem.h, csr.h, regions.ld, csr.json) into a
+ * normalized memory & CSR address map so UI, codegen, linker.ld, and litex_term
+ * share one single source of truth.
+ */
+export function parseLitexMemoryMap(
+  headers?: Record<string, string> | null,
+  extras?: { regionsLd?: string | null; csrJson?: string | null },
+): ParsedLitexMemoryMap {
+  const result: ParsedLitexMemoryMap = { csrBases: {} };
+  const memH = headers?.['mem.h'] ?? '';
+  const csrH = headers?.['csr.h'] ?? '';
+
+  if (memH) {
+    const mRomBase = /#define\s+ROM_BASE\s+(0x[0-9a-fA-F]+)[uUlL]*/.exec(memH);
+    const mRomSize = /#define\s+ROM_SIZE\s+(0x[0-9a-fA-F]+|[0-9]+)[uUlL]*/.exec(memH);
+    const mSramBase = /#define\s+SRAM_BASE\s+(0x[0-9a-fA-F]+)[uUlL]*/.exec(memH);
+    const mSramSize = /#define\s+SRAM_SIZE\s+(0x[0-9a-fA-F]+|[0-9]+)[uUlL]*/.exec(memH);
+    const mCsrBase = /#define\s+CSR_BASE\s+(0x[0-9a-fA-F]+)[uUlL]*/.exec(memH);
+    if (mRomBase) result.romBaseHex = normalizeHex8(mRomBase[1]);
+    if (mRomSize) result.romSizeBytes = parseHexOrDec(mRomSize[1]);
+    if (mSramBase) result.sramBaseHex = normalizeHex8(mSramBase[1]);
+    if (mSramSize) result.sramSizeBytes = parseHexOrDec(mSramSize[1]);
+    if (mCsrBase) result.csrBaseHex = normalizeHex8(mCsrBase[1]);
+  }
+
+  if (extras?.regionsLd) {
+    const reSram = /\bsram\s*:\s*ORIGIN\s*=\s*(0x[0-9a-fA-F]+)\s*,\s*LENGTH\s*=\s*(0x[0-9a-fA-F]+|[0-9]+)/i.exec(
+      extras.regionsLd,
+    );
+    if (reSram) {
+      if (!result.sramBaseHex) result.sramBaseHex = normalizeHex8(reSram[1]);
+      if (!result.sramSizeBytes) result.sramSizeBytes = parseHexOrDec(reSram[2]);
+    }
+    const reRom = /\brom\s*:\s*ORIGIN\s*=\s*(0x[0-9a-fA-F]+)\s*,\s*LENGTH\s*=\s*(0x[0-9a-fA-F]+|[0-9]+)/i.exec(
+      extras.regionsLd,
+    );
+    if (reRom) {
+      if (!result.romBaseHex) result.romBaseHex = normalizeHex8(reRom[1]);
+      if (!result.romSizeBytes) result.romSizeBytes = parseHexOrDec(reRom[2]);
+    }
+  }
+
+  if (extras?.csrJson) {
+    try {
+      const parsed = JSON.parse(extras.csrJson) as {
+        memories?: {
+          rom?: { base?: number | string; size?: number };
+          sram?: { base?: number | string; size?: number };
+          csr?: { base?: number | string };
+        };
+        csr_bases?: Record<string, number | string>;
+      };
+      const toHex8 = (v: number | string | undefined) => {
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          return `0x${v.toString(16).toUpperCase().padStart(8, '0')}`;
+        }
+        if (typeof v === 'string' && /^0x[0-9a-fA-F]+$/i.test(v.trim())) {
+          return normalizeHex8(v);
+        }
+        return undefined;
+      };
+      if (!result.romBaseHex && parsed.memories?.rom?.base !== undefined) {
+        result.romBaseHex = toHex8(parsed.memories.rom.base);
+      }
+      if (!result.romSizeBytes && typeof parsed.memories?.rom?.size === 'number') {
+        result.romSizeBytes = parsed.memories.rom.size;
+      }
+      if (!result.sramBaseHex && parsed.memories?.sram?.base !== undefined) {
+        result.sramBaseHex = toHex8(parsed.memories.sram.base);
+      }
+      if (!result.sramSizeBytes && typeof parsed.memories?.sram?.size === 'number') {
+        result.sramSizeBytes = parsed.memories.sram.size;
+      }
+      if (!result.csrBaseHex && parsed.memories?.csr?.base !== undefined) {
+        result.csrBaseHex = toHex8(parsed.memories.csr.base);
+      }
+      if (parsed.csr_bases && typeof parsed.csr_bases === 'object') {
+        for (const [k, v] of Object.entries(parsed.csr_bases)) {
+          const hex = toHex8(v);
+          if (hex) result.csrBases[k.toLowerCase()] = hex;
+        }
+      }
+    } catch {
+      // ignore malformed csr.json
+    }
+  }
+
+  if (csrH) {
+    const mCsrBase = /#define\s+CSR_BASE\s+\(?\s*(0x[0-9a-fA-F]+)[uUlL]*\s*\)?/.exec(csrH);
+    if (!result.csrBaseHex && mCsrBase) {
+      result.csrBaseHex = normalizeHex8(mCsrBase[1]);
+    }
+    const baseNum = result.csrBaseHex ? parseInt(result.csrBaseHex, 16) : NaN;
+    const reAbs = /#define\s+CSR_([A-Z0-9_]+)_BASE\s+\(?\s*(0x[0-9a-fA-F]+)[uUlL]*\s*\)?/g;
+    let m: RegExpExecArray | null;
+    while ((m = reAbs.exec(csrH)) !== null) {
+      result.csrBases[m[1].toLowerCase()] = normalizeHex8(m[2]);
+    }
+    if (Number.isFinite(baseNum)) {
+      const reRel = /#define\s+CSR_([A-Z0-9_]+)_BASE\s+\(\s*CSR_BASE\s*\+\s*(0x[0-9a-fA-F]+)[uUlL]*\s*\)/g;
+      while ((m = reRel.exec(csrH)) !== null) {
+        const off = parseInt(m[2], 16);
+        if (Number.isFinite(off)) {
+          result.csrBases[m[1].toLowerCase()] = `0x${(baseNum + off).toString(16).toUpperCase().padStart(8, '0')}`;
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
 export interface FirmwareSoCParams {
   safeSlug: string;
   cpuType: 'picorv32' | 'vexriscv';
@@ -44,6 +186,7 @@ export interface FirmwareSoCParams {
   sramSizeBytes: number;
   sramBaseHex: string;
   romBaseHex: string;
+  csrBaseHex: string;
   uartBaseHex: string;
   timerBaseHex: string;
   ledBaseHex: string;
@@ -57,12 +200,12 @@ export function extractSoCParams(
   project: Project,
   blocks: SchematicBlock[],
   _pinMappings: PinMapping[],
+  realMap?: ParsedLitexMemoryMap | null,
 ): FirmwareSoCParams {
   const safeSlug = sanitizeIdentifier(project.slug, 'litex_tang_nano9k_picorv');
   const cpuBlock = blocks.find((b) => b.blockType === 'picorv32' || b.blockType === 'vexriscv');
   const cpuType = cpuBlock?.blockType === 'vexriscv' ? 'vexriscv' : 'picorv32';
-  // PicoRV32 standard on LiteX Tang Nano 9K is rv32im / rv32i (no compressed unless imc).
-  // rv32i is universally safe across both PicoRV32 and VexRiscv LiteX variants.
+  // PicoRV32 standard on LiteX Tang Nano 9K is rv32i (no compressed or standard CSR instructions).
   const march = 'rv32i';
 
   const crgBlock = blocks.find((b) => b.blockType === 'crg_pll');
@@ -72,29 +215,49 @@ export function extractSoCParams(
   const memMapBlock = blocks.find((b) => b.blockType === 'memory_map');
   const romBlock = blocks.find((b) => b.blockType === 'integrated_rom');
   const sramBlock = blocks.find((b) => b.blockType === 'integrated_sram');
-  const romSizeBytes = romBlock
-    ? parseSizeBytes(romBlock.properties['Size (Bytes)'], 32768)
-    : parseSizeBytes(memMapBlock?.properties['ROM Size'], 32768);
-  const sramSizeBytes = sramBlock
-    ? parseSizeBytes(sramBlock.properties['Size (Bytes)'], 16384)
-    : parseSizeBytes(memMapBlock?.properties['SRAM Size'], 16384);
+  const romSizeBytes =
+    realMap?.romSizeBytes ??
+    (romBlock
+      ? parseSizeBytes(romBlock.properties['Size (Bytes)'], 32768)
+      : parseSizeBytes(memMapBlock?.properties['ROM Size'], 32768));
+  const sramSizeBytes =
+    realMap?.sramSizeBytes ??
+    (sramBlock
+      ? parseSizeBytes(sramBlock.properties['Size (Bytes)'], 16384)
+      : parseSizeBytes(memMapBlock?.properties['SRAM Size'], 16384));
+
+  const romBaseHex =
+    realMap?.romBaseHex ?? sanitizeHexAddress(romBlock?.properties['Base Address'], '0x00000000');
+  const sramBaseHex =
+    realMap?.sramBaseHex ?? sanitizeHexAddress(sramBlock?.properties['Base Address'], '0x01000000');
+  const csrBaseHex = realMap?.csrBaseHex ?? '0x82000000';
 
   const uartBlock = blocks.find((b) => b.blockType === 'uart');
   const baudRate = Math.max(1200, Number(uartBlock?.properties['Baud Rate'] ?? 115200) || 115200);
-  const uartBaseHex = sanitizeHexAddress(uartBlock?.properties['Base Address'], '0xF0001000');
+  const uartBaseHex =
+    realMap?.csrBases['uart'] ?? sanitizeHexAddress(uartBlock?.properties['Base Address'], '0x82003000');
 
   const timerBlock = blocks.find((b) => b.blockType === 'timer');
-  const timerBaseHex = sanitizeHexAddress(timerBlock?.properties['Base Address'], '0xF0002000');
+  const timerBaseHex =
+    realMap?.csrBases['timer0'] ?? sanitizeHexAddress(timerBlock?.properties['Base Address'], '0x82002000');
 
   const ledBlock = blocks.find((b) => b.blockType === 'gpio_out');
-  const ledBaseHex = sanitizeHexAddress(ledBlock?.properties['Base Address'], '0xF0004000');
   const ledInstName = sanitizeIdentifier(ledBlock?.instanceName ?? 'led_gpio', 'led_gpio').toLowerCase();
+  const ledBaseHex =
+    realMap?.csrBases[ledInstName] ??
+    realMap?.csrBases['led_gpio'] ??
+    sanitizeHexAddress(ledBlock?.properties['Base Address'], '0x82001800');
   const ledWidth = Math.max(1, Math.min(8, Math.round(Number(ledBlock?.properties['Width (Bits)'] ?? 3) || 3)));
   const polarityRaw = String(ledBlock?.properties['Active Polarity'] ?? ledBlock?.properties['Polarity'] ?? 'Active-Low');
   const ledActiveLow = /low/i.test(polarityRaw);
 
   const pwmBlock = blocks.find((b) => b.blockType === 'pwm');
-  const pwmBaseHex = pwmBlock ? sanitizeHexAddress(pwmBlock.properties['Base Address'], '0xF0003000') : null;
+  const pwmInstName = pwmBlock ? sanitizeIdentifier(pwmBlock.instanceName, 'pwm_0').toLowerCase() : '';
+  const pwmBaseHex = pwmBlock
+    ? (realMap?.csrBases[pwmInstName] ??
+        realMap?.csrBases['pwm_0'] ??
+        sanitizeHexAddress(pwmBlock.properties['Base Address'], '0x82002800'))
+    : null;
 
   return {
     safeSlug,
@@ -105,8 +268,9 @@ export function extractSoCParams(
     baudRate,
     romSizeBytes,
     sramSizeBytes,
-    sramBaseHex: '0x10000000',
-    romBaseHex: '0x00000000',
+    sramBaseHex,
+    romBaseHex,
+    csrBaseHex,
     uartBaseHex,
     timerBaseHex,
     ledBaseHex,
@@ -137,8 +301,9 @@ export function generateSocConfigHeader(params: FirmwareSoCParams): string {
 #define SOC_ROM_SIZE        ${romHex}UL
 #define SOC_SRAM_BASE       ${params.sramBaseHex}UL
 #define SOC_SRAM_SIZE       ${sramHex}UL
+#define SOC_CSR_BASE        ${params.csrBaseHex}UL
 
-/* Default peripheral base addresses (overridden automatically when real LiteX csr.h exists) */
+/* Default peripheral base addresses (synced automatically from real LiteX mem.h / csr.h) */
 #define SOC_UART_BASE       ${params.uartBaseHex}UL
 #define SOC_TIMER0_BASE     ${params.timerBaseHex}UL
 #define SOC_LED_BASE        ${params.ledBaseHex}UL
@@ -193,7 +358,7 @@ export function generateFallbackMemHeader(params: FirmwareSoCParams): string {
 #define SRAM_BASE ${params.sramBaseHex}
 #define SRAM_SIZE ${sramHex}
 
-#define CSR_BASE 0xf0000000
+#define CSR_BASE ${params.csrBaseHex}
 
 #endif /* __GENERATED_MEM_H */
 `;
@@ -322,7 +487,7 @@ export function generateFallbackCsrHeader(params: FirmwareSoCParams): string {
 #include <hw/common.h>
 #endif
 
-#define CSR_BASE               0xF0000000UL
+#define CSR_BASE               ${params.csrBaseHex}UL
 #define CSR_UART_BASE          ${params.uartBaseHex}UL
 #define CSR_UART_RXTX_ADDR     (CSR_UART_BASE + 0x00UL)
 #define CSR_UART_TXFULL_ADDR   (CSR_UART_BASE + 0x04UL)
@@ -415,7 +580,7 @@ export function generateDefaultMainC(params: FirmwareSoCParams): string {
  * Target: Sipeed Tang Nano 9K (${params.cpuType.toUpperCase()} @ ${params.sysClkMHz} MHz, ${Math.round(params.sramSizeBytes / 1024)} KiB SRAM)
  *
  * Upload without re-synthesizing FPGA:
- *   litex_term --serial-boot --kernel firmware.bin --kernel-adr ${params.sramBaseHex} COM10 --speed ${params.baudRate}
+ *   litex_term --serial-boot --kernel firmware.bin --kernel-adr ${params.sramBaseHex} --safe --speed ${params.baudRate} COM26
  */
 
 #include <stdint.h>
@@ -477,24 +642,26 @@ static void delay_cycles(volatile uint32_t count) {
 
 int main(void) {
     uint32_t tick = 0;
+    uint32_t shift = 0;
 
-    uart_puts("\\n========================================\\n");
-    uart_puts("  SoC Studio Bare-Metal Firmware Boot!\\n");
-    uart_puts("  Project: " SOC_PROJECT_NAME "\\n");
-    uart_puts("  CPU:     " SOC_CPU_TYPE " @ ${params.sysClkMHz} MHz\\n");
-    uart_puts("========================================\\n\\n");
+    uart_puts("\\n=== SoC Studio Firmware Boot ===\\n");
+    uart_puts("Project: " SOC_PROJECT_NAME "\\n");
+    uart_puts("CPU: " SOC_CPU_TYPE " @ ${params.sysClkMHz} MHz\\n\\n");
 
     while (1) {
-        uint32_t pattern = 1U << (tick % SOC_LED_WIDTH);
+        uint32_t pattern = 1U << shift;
         leds_write(pattern);
 
         uart_puts("[tick ");
         uart_print_hex(tick);
-        uart_puts("] LED pattern = ");
+        uart_puts("] LED = ");
         uart_print_hex(pattern);
         uart_puts("\\n");
 
         tick++;
+        if (++shift >= SOC_LED_WIDTH) {
+            shift = 0;
+        }
         delay_cycles(SOC_SYS_CLK_HZ / 12UL);
     }
 
@@ -530,7 +697,7 @@ $(TARGET).bin: $(TARGET).elf
 \t$(OBJCOPY) -O binary $< $@
 
 upload: $(TARGET).bin
-\tlitex_term --serial-boot --kernel $< --kernel-adr ${params.sramBaseHex} COM10 --speed ${params.baudRate}
+\tlitex_term --serial-boot --kernel $< --kernel-adr ${params.sramBaseHex} --safe --speed ${params.baudRate} COM26
 
 clean:
 \trm -rf build
@@ -542,8 +709,9 @@ export function generateDefaultFirmwareFiles(
   blocks: SchematicBlock[],
   pinMappings: PinMapping[],
   realGeneratedHeaders?: Record<string, string> | null,
+  realMap?: ParsedLitexMemoryMap | null,
 ): FirmwareFile[] {
-  const params = extractSoCParams(project, blocks, pinMappings);
+  const params = extractSoCParams(project, blocks, pinMappings, realMap);
   const realCsr = realGeneratedHeaders?.['csr.h'];
   const realSoc = realGeneratedHeaders?.['soc.h'];
   const realMem = realGeneratedHeaders?.['mem.h'];

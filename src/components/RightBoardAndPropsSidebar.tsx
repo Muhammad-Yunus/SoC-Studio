@@ -1,13 +1,32 @@
-import React, { useState } from 'react';
-import { ChevronDown, ChevronRight, Lightbulb, MapPin, Cpu, Zap } from 'lucide-react';
-import type { PinMapping, SchematicBlock } from '../types/soc.ts';
+import React, { useEffect, useState } from 'react';
+import {
+  ArrowRightLeft,
+  Bell,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  Lightbulb,
+  MapPin,
+  Repeat,
+  Zap,
+} from 'lucide-react';
+import type {
+  PinMapping,
+  SchematicBlock,
+  WishboneBusConfig,
+  WishboneBusMetrics,
+} from '../types/soc.ts';
 import {
   TANG_NANO_9K_ALL_PINS,
   getPropertySelectSchema,
 } from '../lib/propertyOptions.ts';
+import { MAX_BUS_PADDING } from '../lib/wishboneBus.ts';
 
 interface RightBoardAndPropsSidebarProps {
   selectedBlock: SchematicBlock | null;
+  busSelected: boolean;
+  busConfig: WishboneBusConfig;
+  busMetrics: WishboneBusMetrics;
   pinMappings: PinMapping[];
   highlightedPinId: string | null;
   onSelectPin: (pin: PinMapping) => void;
@@ -16,6 +35,7 @@ interface RightBoardAndPropsSidebarProps {
     key: string,
     value: string | number | boolean,
   ) => void;
+  onUpdateBusConfig: (patch: Partial<WishboneBusConfig>) => void;
   onUpdatePinPackage: (pinId: string, packagePin: string) => void;
 }
 
@@ -39,14 +59,64 @@ function computePinCalloutY(idx: number, count: number): number {
   if (count <= 3) {
     return idx === 0 ? 60 : idx === 1 ? 73 : 124;
   }
-  const minY = 34;
-  const maxY = 166;
+  const minY = 26;
+  const maxY = 172;
   return Math.round(minY + ((maxY - minY) / Math.max(1, count - 1)) * idx);
+}
+
+function getPinCalloutTag(pin: PinMapping): string {
+  const sig = pin.signalName.toUpperCase();
+  if (sig === 'TX' || sig === 'RX' || sig === 'MOSI' || sig === 'MISO' || sig === 'SCLK' || sig === 'CLK' || sig === 'SCL' || sig === 'SDA' || sig === 'DOUT' || sig === 'R' || sig === 'G' || sig === 'B' || sig === 'A') {
+    return sig;
+  }
+  if (sig === 'CS_N') return 'CS';
+  if (sig === 'BCLK') return 'BCK';
+  if (sig === 'LRCLK') return 'LRC';
+  if (sig === 'SDATA') return 'DAT';
+  if (sig === 'CLK_P') return 'CK+';
+  if (sig === 'CLK_N') return 'CK-';
+  if (sig === 'DATA0_P') return 'D0+';
+  if (sig === 'DATA0_N') return 'D0-';
+  if (sig === 'DATA1_P') return 'D1+';
+  if (sig === 'DATA1_N') return 'D1-';
+  if (sig === 'DATA2_P') return 'D2+';
+  if (sig === 'DATA2_N') return 'D2-';
+  if (sig === 'PWM_OUT') return 'PWM';
+  if (sig === 'SERVO_OUT') return 'SRV';
+  if (sig === 'BUZ_OUT') return 'BUZ';
+  if (sig === 'SIG_IN') return 'FRQ';
+  if (sig === 'IRQ_IN') return 'IRQ';
+  if (pin.pinLabel.startsWith('Pin_LED_')) return pin.pinLabel.replace('Pin_', '').replace('_', '');
+  return pin.signalName.slice(0, 6);
+}
+
+function getPinCalloutColor(pin: PinMapping): string {
+  switch (pin.iconKind) {
+    case 'spi':
+      return '#2563EB';
+    case 'i2c':
+      return '#7C3AED';
+    case 'irq':
+      return '#D97706';
+    case 'led':
+      return '#22C55E';
+    default:
+      return '#059669';
+  }
 }
 
 function renderPinRowIcon(pin: PinMapping): React.ReactNode {
   if (pin.pinLabel === 'Pin_LED_0' || pin.pinLabel === 'Pin_LED_1') {
     return <Zap className="w-3.5 h-3.5 text-[#D97706]" />;
+  }
+  if (pin.iconKind === 'spi') {
+    return <ArrowRightLeft className="w-3.5 h-3.5 text-[#2563EB]" />;
+  }
+  if (pin.iconKind === 'i2c') {
+    return <Repeat className="w-3.5 h-3.5 text-[#7C3AED]" />;
+  }
+  if (pin.iconKind === 'irq') {
+    return <Bell className="w-3.5 h-3.5 text-[#D97706]" />;
   }
   if (pin.iconKind === 'uart' || pin.iconKind === 'pwm' || pin.pinLabel === 'Pin_LED_2') {
     return <MapPin className="w-3.5 h-3.5 text-[#059669]" />;
@@ -59,15 +129,36 @@ function renderPinRowIcon(pin: PinMapping): React.ReactNode {
 
 export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps> = ({
   selectedBlock,
+  busSelected,
+  busConfig,
+  busMetrics,
   pinMappings,
   highlightedPinId,
   onSelectPin,
   onUpdateBlockProperty,
+  onUpdateBusConfig,
   onUpdatePinPackage,
 }) => {
   const [propsOpen, setPropsOpen] = useState(true);
   const [editingPinId, setEditingPinId] = useState<string | null>(null);
   const [imgError, setImgError] = useState(false);
+  const [busLengthDraft, setBusLengthDraft] = useState<string>(String(busMetrics.currentLength));
+
+  useEffect(() => {
+    setBusLengthDraft(String(busMetrics.currentLength));
+  }, [busMetrics.currentLength]);
+
+  const commitBusLength = (rawStr: string) => {
+    const raw = Number(rawStr);
+    const nextLen = Number.isFinite(raw)
+      ? Math.max(busMetrics.compactLength, Math.round(raw))
+      : busMetrics.compactLength;
+    setBusLengthDraft(String(nextLen));
+    onUpdateBusConfig({
+      autoFit: false,
+      manualLength: nextLen,
+    });
+  };
 
   const orderedPins = [...pinMappings].sort(
     (a, b) => (PIN_DISPLAY_ORDER[a.id] ?? 99) - (PIN_DISPLAY_ORDER[b.id] ?? 99),
@@ -114,18 +205,12 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
               aria-label="Tang Nano 9K active pin callouts"
             >
               {/* Left Pin Callouts */}
-              {leftPins.slice(0, 8).map((pin, idx) => {
-                const count = Math.min(8, leftPins.length);
+              {leftPins.slice(0, 10).map((pin, idx) => {
+                const count = Math.min(10, leftPins.length);
                 const py = computePinCalloutY(idx, count);
                 const isActive = highlightedPinId === pin.id;
-                const color = pin.iconKind === 'led' ? '#F59E0B' : '#22C55E';
-                const shortTag = pin.pinLabel.includes('TX')
-                  ? 'TX'
-                  : pin.pinLabel.includes('RX')
-                  ? 'RX'
-                  : pin.pinLabel.includes('PWM')
-                  ? 'PWM'
-                  : pin.signalName;
+                const color = getPinCalloutColor(pin);
+                const shortTag = getPinCalloutTag(pin);
 
                 return (
                   <g
@@ -155,7 +240,7 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
                       y={py + 3}
                       textAnchor="end"
                       fill={isActive ? '#CE3B34' : '#1E293B'}
-                      fontSize="8.5"
+                      fontSize="8.2"
                       fontWeight={isActive ? '700' : '500'}
                       fontFamily="var(--font-mono)"
                     >
@@ -166,12 +251,12 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
               })}
 
               {/* Right Pin Callouts */}
-              {rightPins.slice(0, 8).map((pin, idx) => {
-                const count = Math.min(8, rightPins.length);
+              {rightPins.slice(0, 10).map((pin, idx) => {
+                const count = Math.min(10, rightPins.length);
                 const py = computePinCalloutY(idx, count);
                 const isActive = highlightedPinId === pin.id;
-                const color = pin.iconKind === 'led' ? '#22C55E' : '#F59E0B';
-                const shortTag = pin.pinLabel.replace('Pin_', '').replace('_', '');
+                const color = getPinCalloutColor(pin);
+                const shortTag = getPinCalloutTag(pin);
 
                 return (
                   <g
@@ -201,7 +286,7 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
                       y={py + 3}
                       textAnchor="start"
                       fill={isActive ? '#CE3B34' : '#1E293B'}
-                      fontSize="8.5"
+                      fontSize="8.2"
                       fontWeight={isActive ? '700' : '500'}
                       fontFamily="var(--font-mono)"
                     >
@@ -215,7 +300,7 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
         </div>
 
         {/* Active Pin Rows (all 6 default pins fit cleanly; scrolls when >6 pins) */}
-        <div className={`divide-y divide-[#F1F3F5] border-t border-[#ECEEF2] ${orderedPins.length > 6 ? 'max-h-[150px] overflow-y-auto' : ''}`}>
+        <div className={`divide-y divide-[#F1F3F5] border-t border-[#ECEEF2] ${orderedPins.length > 6 ? 'max-h-[180px] overflow-y-auto' : ''}`}>
           {orderedPins.map((pin) => {
             const isHighlighted = highlightedPinId === pin.id;
             const isEditing = editingPinId === pin.id;
@@ -391,9 +476,152 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
                   })}
                 </div>
               </div>
+            ) : busSelected ? (
+              <div className="space-y-2">
+                <div className="px-2 py-1 border border-[#F5C2C2] rounded-[4px] bg-[#FEF2F2] text-[11.5px] flex items-center gap-1.5">
+                  <span className="text-slate-500">Name:</span>
+                  <span className="font-semibold text-[#C43E3E] truncate">
+                    bus_wishbone [LiteX Crossbar]
+                  </span>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="grid grid-cols-[106px_1fr] items-center gap-1.5">
+                    <label className="text-[11px] text-slate-600 truncate">
+                      Auto Extend
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateBusConfig({
+                          autoFit: !busConfig.autoFit,
+                          manualLength: !busConfig.autoFit ? null : busMetrics.currentLength,
+                        })
+                      }
+                      className={`h-[24px] px-2 text-left text-[11px] font-mono-tech border rounded-[3px] ${
+                        busConfig.autoFit
+                          ? 'bg-[#D1FAE5] border-[#6EE7B7] text-[#065F46]'
+                          : 'bg-white border-[#D8DCE3] text-slate-600'
+                      }`}
+                    >
+                      {busConfig.autoFit ? 'true' : 'false'}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-[106px_1fr] items-center gap-1.5">
+                    <label className="text-[11px] text-slate-600 truncate" title="Padding beyond outermost connected bus taps">
+                      End Padding (px)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={MAX_BUS_PADDING}
+                      step={8}
+                      value={busConfig.padding}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        if (Number.isFinite(raw)) {
+                          const clamped = Math.max(0, Math.min(MAX_BUS_PADDING, Math.round(raw)));
+                          onUpdateBusConfig({
+                            autoFit: true,
+                            padding: clamped,
+                            manualLength: null,
+                          });
+                        }
+                      }}
+                      className="h-[24px] px-2 text-[11px] font-mono-tech bg-white border border-[#D8DCE3] rounded-[3px] text-slate-800 focus:outline-none focus:border-[#CE3B34]"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-[106px_1fr] items-center gap-1.5">
+                    <label
+                      className="text-[11px] text-slate-600 truncate"
+                      title={`Minimum ${busMetrics.compactLength} px (compact to connected blocks)`}
+                    >
+                      Bus Length (px)
+                    </label>
+                    <input
+                      type="number"
+                      min={busMetrics.compactLength}
+                      step={16}
+                      value={busLengthDraft}
+                      onChange={(e) => {
+                        const nextStr = e.target.value;
+                        setBusLengthDraft(nextStr);
+                        const raw = Number(nextStr);
+                        if (Number.isFinite(raw) && raw >= busMetrics.compactLength) {
+                          onUpdateBusConfig({
+                            autoFit: false,
+                            manualLength: Math.round(raw),
+                          });
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          commitBusLength(busLengthDraft);
+                        }
+                      }}
+                      onBlur={() => commitBusLength(busLengthDraft)}
+                      className="h-[24px] px-2 text-[11px] font-mono-tech bg-white border border-[#D8DCE3] rounded-[3px] text-slate-800 focus:outline-none focus:border-[#CE3B34]"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateBusConfig({
+                          autoFit: false,
+                          manualLength: busMetrics.compactLength,
+                        })
+                      }
+                      title="Shorten tightly to outermost connected blocks without moving any block"
+                      className="h-[24px] px-2 text-[11px] font-medium bg-white border border-[#D8DCE3] hover:border-[#C43E3E] hover:text-[#C43E3E] rounded-[3px] text-slate-700 transition-colors"
+                    >
+                      Compact
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateBusConfig({
+                          autoFit: true,
+                          manualLength: null,
+                        })
+                      }
+                      title="Auto-fit to connected blocks plus end padding"
+                      className="h-[24px] px-2 text-[11px] font-medium bg-white border border-[#D8DCE3] hover:border-[#C43E3E] hover:text-[#C43E3E] rounded-[3px] text-slate-700 transition-colors"
+                    >
+                      Auto Fit
+                    </button>
+                  </div>
+
+                  <div className="pt-1.5 mt-1 border-t border-[#ECEEF2] space-y-1">
+                    <div className="grid grid-cols-[106px_1fr] items-center gap-1.5">
+                      <span className="text-[11px] text-slate-500">Min (Compact)</span>
+                      <span className="text-[11px] font-mono-tech text-slate-700">
+                        {busMetrics.compactLength} px
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-[106px_1fr] items-center gap-1.5">
+                      <span className="text-[11px] text-slate-500">Connected Ports</span>
+                      <span className="text-[11px] font-mono-tech text-slate-700">
+                        {busMetrics.attachedPorts}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-[106px_1fr] items-center gap-1.5">
+                      <span className="text-[11px] text-slate-500">Data Width</span>
+                      <span className="text-[11px] font-mono-tech text-slate-700">32-bit</span>
+                    </div>
+                    <div className="grid grid-cols-[106px_1fr] items-center gap-1.5">
+                      <span className="text-[11px] text-slate-500">Address Space</span>
+                      <span className="text-[11px] font-mono-tech text-slate-700">4.0 GiB</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
             ) : (
               <div className="text-[11.5px] text-slate-400 py-5 text-center">
-                Select any block on the schematic canvas to inspect and edit its LiteX CSR parameters.
+                Select any block or the Wishbone bus line on the schematic canvas to inspect and edit its properties.
               </div>
             )}
           </div>

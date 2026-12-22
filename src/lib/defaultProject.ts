@@ -181,6 +181,89 @@ export const BLOCK_CATALOG: LibraryCatalogItem[] = [
       { id: 'wb_master', name: 'wb_master', side: 'right', kind: 'wishbone_master' },
     ],
   },
+  {
+    blockType: 'serv',
+    category: 'core',
+    headerColor: 'blue',
+    label: 'SERV CPU',
+    defaultInstancePrefix: 'cpu_serv',
+    description: 'Ultra-tiny bit-serial RV32I soft core (~200 LUTs) for compact GW1NR-9C designs.',
+    subtitle: 'cpu_type="serv"',
+    badgeText: 'Bit-serial RV32I',
+    defaultWidth: 168,
+    defaultHeight: 136,
+    defaultProperties: {
+      'Instance Name': 'cpu_serv',
+      'CPU Variant': 'standard',
+      'Base Address': '0x00000000',
+      'Reset Vector': '0x00000000',
+    },
+    defaultPorts: [
+      { id: 'wb_master', name: 'wb_master', side: 'right', kind: 'wishbone_master' },
+      { id: 'interrupts', name: 'interrupts[31:0]', side: 'right', kind: 'irq' },
+    ],
+  },
+  {
+    blockType: 'femtorv',
+    category: 'core',
+    headerColor: 'blue',
+    label: 'FemtoRV CPU',
+    defaultInstancePrefix: 'cpu_femto',
+    description: 'Compact RV32I/IM soft core built into LiteX — ideal for GW1NR-9C designs with HDMI or SDCard.',
+    subtitle: 'cpu_type="femtorv"',
+    badgeText: 'Compact RV32I',
+    defaultWidth: 168,
+    defaultHeight: 136,
+    defaultProperties: {
+      'Instance Name': 'cpu_femto',
+      'CPU Variant': 'quark',
+      'Base Address': '0x00000000',
+      'Reset Vector': '0x00000000',
+    },
+    defaultPorts: [
+      { id: 'wb_master', name: 'wb_master', side: 'right', kind: 'wishbone_master' },
+      { id: 'interrupts', name: 'interrupts[31:0]', side: 'right', kind: 'irq' },
+    ],
+  },
+  {
+    blockType: 'identifier',
+    category: 'core',
+    headerColor: 'yellow',
+    label: 'Identifier (SysID)',
+    defaultInstancePrefix: 'sys_ident',
+    description: 'Read-only LiteX SoC build identifier string exposed via CSR.',
+    defaultWidth: 158,
+    defaultHeight: 96,
+    defaultProperties: {
+      'Instance Name': 'sys_ident',
+      'Base Address': '0x82005000',
+      'ID String': 'SoC Studio Tang9K',
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'ident_mem', name: 'ident_mem', side: 'right', kind: 'csr' },
+    ],
+  },
+  {
+    blockType: 'watchdog',
+    category: 'core',
+    headerColor: 'yellow',
+    label: 'Watchdog Timer',
+    defaultInstancePrefix: 'watchdog',
+    description: 'Hardware countdown watchdog that triggers SoC reset or IRQ on firmware hang.',
+    defaultWidth: 158,
+    defaultHeight: 108,
+    defaultProperties: {
+      'Instance Name': 'watchdog_0',
+      'Base Address': '0x82005400',
+      'Timeout (ms)': 1000,
+      'Action': 'System Reset',
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'wdt_rst', name: 'wdt_rst', side: 'right', kind: 'reset' },
+    ],
+  },
 
   // Memory
   {
@@ -210,12 +293,12 @@ export const BLOCK_CATALOG: LibraryCatalogItem[] = [
     label: 'Integrated SRAM',
     defaultInstancePrefix: 'sram_bram',
     description: 'On-chip Gowin BSRAM main working RAM.',
-    bodyLines: ['SRAM: 16 KB (BRAM)', 'Base: 0x10000000'],
+    bodyLines: ['SRAM: 16 KB (BRAM)', 'Base: 0x01000000'],
     defaultWidth: 162,
     defaultHeight: 112,
     defaultProperties: {
       'Instance Name': 'sram_bram',
-      'Base Address': '0x10000000',
+      'Base Address': '0x01000000',
       'Size (Bytes)': 16384,
       'Memory Type': 'BSRAM',
     },
@@ -263,6 +346,30 @@ export const BLOCK_CATALOG: LibraryCatalogItem[] = [
       { id: 'wb_slave', name: 'wb_slave', side: 'bottom', kind: 'wishbone_slave' },
     ],
   },
+  {
+    blockType: 'spi_sdcard',
+    category: 'memory',
+    headerColor: 'purple',
+    label: 'MicroSD (SPI)',
+    defaultInstancePrefix: 'sdcard',
+    description: 'Onboard Tang Nano 9K TF card slot (P36–P39) via LiteX add_spi_sdcard().',
+    subtitle: 'spisdcard (onboard)',
+    defaultWidth: 162,
+    defaultHeight: 128,
+    defaultProperties: {
+      'Instance Name': 'sdcard_0',
+      'Base Address': '0x82007400',
+      'Mode': 'SPI (Onboard TF)',
+      'SPI Clock (MHz)': 4,
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'clk', name: 'clk', side: 'right', kind: 'io' },
+      { id: 'mosi', name: 'mosi', side: 'right', kind: 'io' },
+      { id: 'cs_n', name: 'cs_n', side: 'right', kind: 'io' },
+      { id: 'miso', name: 'miso', side: 'right', kind: 'io' },
+    ],
+  },
 
   // Peripherals
   {
@@ -276,9 +383,9 @@ export const BLOCK_CATALOG: LibraryCatalogItem[] = [
     defaultHeight: 146,
     defaultProperties: {
       'Instance Name': 'UART_1',
-      'Base Address': '0xF0001000',
+      'Base Address': '0x82003000',
       'Baud Rate': 115200,
-      'FIFO Depth': '16 bytes',
+      'FIFO Depth': '64 bytes',
       'Interrupt Line': 'IRQ 0',
     },
     defaultPorts: [
@@ -299,7 +406,7 @@ export const BLOCK_CATALOG: LibraryCatalogItem[] = [
     defaultHeight: 110,
     defaultProperties: {
       'Instance Name': 'Timer0',
-      'Base Address': '0xF0002000',
+      'Base Address': '0x82002000',
       'Width': '32-bit',
       'Interrupt Line': 'IRQ 1',
     },
@@ -319,7 +426,7 @@ export const BLOCK_CATALOG: LibraryCatalogItem[] = [
     defaultHeight: 110,
     defaultProperties: {
       'Instance Name': 'PWM_0',
-      'Base Address': '0xF0003000',
+      'Base Address': '0x82002800',
       'Period Width': '16-bit',
       'Default Duty': '50%',
     },
@@ -339,7 +446,7 @@ export const BLOCK_CATALOG: LibraryCatalogItem[] = [
     defaultHeight: 110,
     defaultProperties: {
       'Instance Name': 'LED_GPIO',
-      'Base Address': '0xF0004000',
+      'Base Address': '0x82001800',
       'Width (Bits)': 3,
       'Active Polarity': 'Active-Low',
     },
@@ -359,7 +466,7 @@ export const BLOCK_CATALOG: LibraryCatalogItem[] = [
     defaultHeight: 110,
     defaultProperties: {
       'Instance Name': 'BTN_GPIO',
-      'Base Address': '0xF0004800',
+      'Base Address': '0x82001000',
       'Width (Bits)': 2,
       'Pull Mode': 'UP',
     },
@@ -369,25 +476,47 @@ export const BLOCK_CATALOG: LibraryCatalogItem[] = [
     ],
   },
   {
+    blockType: 'gpio_bidir',
+    category: 'peripheral',
+    headerColor: 'green',
+    label: 'GPIOTristate',
+    defaultInstancePrefix: 'BIO_GPIO',
+    description: 'Bidirectional CSR-mapped GPIO bank with output-enable control (oe/in/out).',
+    defaultWidth: 146,
+    defaultHeight: 112,
+    defaultProperties: {
+      'Instance Name': 'BIO_GPIO',
+      'Base Address': '0x82001400',
+      'Width (Bits)': 4,
+      'Pull Mode': 'NONE',
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'io', name: 'io[3:0]', side: 'right', kind: 'io' },
+    ],
+  },
+  {
     blockType: 'spi_master',
     category: 'peripheral',
     headerColor: 'green',
     label: 'SPIMaster',
     defaultInstancePrefix: 'spi_master',
-    description: 'Wishbone SPI master peripheral for external sensors/SD card.',
+    description: 'Wishbone SPI master peripheral for external sensors/SD card/OLED.',
     defaultWidth: 144,
-    defaultHeight: 122,
+    defaultHeight: 138,
     defaultProperties: {
       'Instance Name': 'spi_master_0',
-      'Base Address': '0xF0005000',
+      'Base Address': '0x82000800',
       'Data Width': 8,
       'Max Clock (MHz)': 13.5,
+      'SPI Mode': 'Mode 0 (CPOL=0, CPHA=0)',
     },
     defaultPorts: [
       { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
       { id: 'mosi', name: 'mosi', side: 'right', kind: 'io' },
       { id: 'miso', name: 'miso', side: 'right', kind: 'io' },
       { id: 'clk', name: 'sclk', side: 'right', kind: 'io' },
+      { id: 'cs_n', name: 'cs_n', side: 'right', kind: 'io' },
     ],
   },
   {
@@ -396,18 +525,247 @@ export const BLOCK_CATALOG: LibraryCatalogItem[] = [
     headerColor: 'green',
     label: 'I2CMaster',
     defaultInstancePrefix: 'i2c_master',
-    description: 'Bit-banged or hardware I2C master CSR controller.',
+    description: 'Bit-banged I2C master CSR controller for OLED, BME280, RTC, EEPROM.',
     defaultWidth: 144,
     defaultHeight: 112,
     defaultProperties: {
       'Instance Name': 'i2c_master_0',
-      'Base Address': '0xF0005800',
+      'Base Address': '0x82000C00',
       'Bus Speed': '400 kHz',
     },
     defaultPorts: [
       { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
       { id: 'scl', name: 'scl', side: 'right', kind: 'io' },
       { id: 'sda', name: 'sda', side: 'right', kind: 'io' },
+    ],
+  },
+  {
+    blockType: 'hdmi_video',
+    category: 'peripheral',
+    headerColor: 'green',
+    label: 'HDMI Video (Gowin)',
+    defaultInstancePrefix: 'hdmi',
+    description: 'Onboard Tang Nano 9K HDMI TX (P68–P75) using VideoGowinHDMIPHY.',
+    subtitle: 'VideoGowinHDMIPHY',
+    defaultWidth: 170,
+    defaultHeight: 152,
+    defaultProperties: {
+      'Instance Name': 'hdmi_0',
+      'Base Address': '0x82007800',
+      'Mode': 'Text Terminal',
+      'Timings': '640x480@60Hz',
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'clk_p', name: 'clk_p/n', side: 'right', kind: 'io' },
+      { id: 'data0_p', name: 'data0_p/n', side: 'right', kind: 'io' },
+      { id: 'data1_p', name: 'data1_p/n', side: 'right', kind: 'io' },
+      { id: 'data2_p', name: 'data2_p/n', side: 'right', kind: 'io' },
+    ],
+  },
+  {
+    blockType: 'uart_aux',
+    category: 'peripheral',
+    headerColor: 'green',
+    label: 'Aux UART (Serial)',
+    defaultInstancePrefix: 'uart_aux',
+    description: 'Additional UART serial port on header GPIOs (GPS, ESP32, RS485, BLE).',
+    defaultWidth: 154,
+    defaultHeight: 108,
+    defaultProperties: {
+      'Instance Name': 'uart_aux_1',
+      'Base Address': '0x82007C00',
+      'Baud Rate': 115200,
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'tx', name: 'tx', side: 'right', kind: 'io' },
+      { id: 'rx', name: 'rx', side: 'right', kind: 'io' },
+    ],
+  },
+  {
+    blockType: 'spi_slave',
+    category: 'peripheral',
+    headerColor: 'green',
+    label: 'SPISlave',
+    defaultInstancePrefix: 'spi_slave',
+    description: 'Compact CSR-backed SPI Slave for connecting an external MCU to the FPGA.',
+    defaultWidth: 156,
+    defaultHeight: 132,
+    defaultProperties: {
+      'Instance Name': 'spi_slave_1',
+      'Base Address': '0x82008000',
+      'Data Width': 8,
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'sclk', name: 'sclk', side: 'right', kind: 'io' },
+      { id: 'mosi', name: 'mosi', side: 'right', kind: 'io' },
+      { id: 'miso', name: 'miso', side: 'right', kind: 'io' },
+      { id: 'cs_n', name: 'cs_n', side: 'right', kind: 'io' },
+    ],
+  },
+  {
+    blockType: 'i2c_slave',
+    category: 'peripheral',
+    headerColor: 'green',
+    label: 'I2CSlave',
+    defaultInstancePrefix: 'i2c_slave',
+    description: 'Lightweight I2C Slave CSR bridge so external MCUs can read/write FPGA registers.',
+    defaultWidth: 156,
+    defaultHeight: 110,
+    defaultProperties: {
+      'Instance Name': 'i2c_slave_1',
+      'Base Address': '0x82008400',
+      'Slave Address': '0x42',
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'scl', name: 'scl', side: 'right', kind: 'io' },
+      { id: 'sda', name: 'sda', side: 'right', kind: 'io' },
+    ],
+  },
+  {
+    blockType: 'i2s_audio',
+    category: 'peripheral',
+    headerColor: 'green',
+    label: 'I2S Audio TX',
+    defaultInstancePrefix: 'i2s_tx',
+    description: 'Compact stereo I2S audio transmitter for external DACs (MAX98357A / PCM5102A).',
+    defaultWidth: 156,
+    defaultHeight: 120,
+    defaultProperties: {
+      'Instance Name': 'i2s_tx_1',
+      'Base Address': '0x82008800',
+      'Sample Rate': '48 kHz',
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'bclk', name: 'bclk', side: 'right', kind: 'io' },
+      { id: 'lrclk', name: 'lrclk', side: 'right', kind: 'io' },
+      { id: 'sdata', name: 'sdata', side: 'right', kind: 'io' },
+    ],
+  },
+  {
+    blockType: 'ws2812',
+    category: 'peripheral',
+    headerColor: 'green',
+    label: 'WS2812 / NeoPixel',
+    defaultInstancePrefix: 'ws2812',
+    description: 'Single-wire addressable RGB LED driver (WS2812B / SK6812) with CSR buffer.',
+    defaultWidth: 156,
+    defaultHeight: 108,
+    defaultProperties: {
+      'Instance Name': 'ws2812_0',
+      'Base Address': '0x82005800',
+      'LED Count': 8,
+      'Color Order': 'GRB',
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'dout', name: 'dout', side: 'right', kind: 'io' },
+    ],
+  },
+  {
+    blockType: 'rgb_led',
+    category: 'peripheral',
+    headerColor: 'green',
+    label: 'RGB LED (PWM)',
+    defaultInstancePrefix: 'rgb_led',
+    description: '3-channel PWM controller for common-cathode/anode RGB LED.',
+    defaultWidth: 148,
+    defaultHeight: 122,
+    defaultProperties: {
+      'Instance Name': 'rgb_led_0',
+      'Base Address': '0x82005C00',
+      'Period Width': '12-bit',
+      'Active Polarity': 'Active-High',
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'r', name: 'r', side: 'right', kind: 'io' },
+      { id: 'g', name: 'g', side: 'right', kind: 'io' },
+      { id: 'b', name: 'b', side: 'right', kind: 'io' },
+    ],
+  },
+  {
+    blockType: 'encoder',
+    category: 'peripheral',
+    headerColor: 'green',
+    label: 'Rotary Encoder',
+    defaultInstancePrefix: 'encoder',
+    description: 'Quadrature A/B decoder with signed 32-bit CSR position counter.',
+    defaultWidth: 152,
+    defaultHeight: 112,
+    defaultProperties: {
+      'Instance Name': 'encoder_0',
+      'Base Address': '0x82006000',
+      'Counter Width': '32-bit',
+      'Pull Mode': 'UP',
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'a', name: 'a', side: 'right', kind: 'io' },
+      { id: 'b', name: 'b', side: 'right', kind: 'io' },
+    ],
+  },
+  {
+    blockType: 'freq_meter',
+    category: 'peripheral',
+    headerColor: 'green',
+    label: 'FreqMeter',
+    defaultInstancePrefix: 'freq_meter',
+    description: 'LiteX hardware frequency counter measuring an external clock/pulse pin.',
+    defaultWidth: 148,
+    defaultHeight: 104,
+    defaultProperties: {
+      'Instance Name': 'freq_meter_0',
+      'Base Address': '0x82006400',
+      'Gate Period': '1 s',
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'sig_in', name: 'sig_in', side: 'right', kind: 'io' },
+    ],
+  },
+  {
+    blockType: 'buzzer',
+    category: 'peripheral',
+    headerColor: 'green',
+    label: 'Tone / Buzzer',
+    defaultInstancePrefix: 'buzzer',
+    description: 'PWM square-wave audio/tone generator for passive piezo buzzer.',
+    defaultWidth: 148,
+    defaultHeight: 104,
+    defaultProperties: {
+      'Instance Name': 'buzzer_0',
+      'Base Address': '0x82006800',
+      'Default Freq (Hz)': 440,
+      'Default Duty': '50%',
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'buz_out', name: 'buz_out', side: 'right', kind: 'io' },
+    ],
+  },
+  {
+    blockType: 'servo',
+    category: 'peripheral',
+    headerColor: 'green',
+    label: 'Servo PWM',
+    defaultInstancePrefix: 'servo',
+    description: '50 Hz RC servo pulse generator (1.0–2.0 ms pulse width via CSR).',
+    defaultWidth: 148,
+    defaultHeight: 104,
+    defaultProperties: {
+      'Instance Name': 'servo_0',
+      'Base Address': '0x82006C00',
+      'Frame Rate': '50 Hz',
+      'Initial Angle': '90 deg',
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'servo_out', name: 'servo_out', side: 'right', kind: 'io' },
     ],
   },
 
@@ -423,7 +781,7 @@ export const BLOCK_CATALOG: LibraryCatalogItem[] = [
     defaultHeight: 116,
     defaultProperties: {
       'Instance Name': 'Control_Status_Regs',
-      'Base Address': '0xF0006000',
+      'Base Address': '0x82004000',
       'Register Width': 32,
       'Reset Value': '0x00000000',
     },
@@ -444,12 +802,70 @@ export const BLOCK_CATALOG: LibraryCatalogItem[] = [
     defaultHeight: 102,
     defaultProperties: {
       'Instance Name': 'hw_status_0',
-      'Base Address': '0xF0006400',
+      'Base Address': '0x82004400',
       'Register Width': 32,
     },
     defaultPorts: [
       { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
       { id: 'status', name: 'status_in[31:0]', side: 'right', kind: 'csr' },
+    ],
+  },
+  {
+    blockType: 'csr_event',
+    category: 'custom_csr',
+    headerColor: 'yellow',
+    label: 'EventManager (IRQ)',
+    defaultInstancePrefix: 'ext_ev',
+    description: 'External edge-triggered interrupt controller via LiteX EventManager.',
+    defaultWidth: 168,
+    defaultHeight: 112,
+    defaultProperties: {
+      'Instance Name': 'ext_ev_0',
+      'Base Address': '0x82004800',
+      'Edge Mode': 'Rising',
+      'Interrupt Line': 'IRQ 2',
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'irq_in', name: 'irq_in', side: 'right', kind: 'io' },
+      { id: 'irq', name: 'irq[2]', side: 'right', kind: 'irq' },
+    ],
+  },
+  {
+    blockType: 'dna_id',
+    category: 'custom_csr',
+    headerColor: 'yellow',
+    label: 'Version / Magic CSR',
+    defaultInstancePrefix: 'hw_ver',
+    description: 'Read-only 32-bit firmware-visible hardware version/magic ID register.',
+    defaultWidth: 164,
+    defaultHeight: 102,
+    defaultProperties: {
+      'Instance Name': 'hw_ver_0',
+      'Base Address': '0x82004C00',
+      'Magic Value': '0x20260001',
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'ver_out', name: 'ver_id[31:0]', side: 'right', kind: 'csr' },
+    ],
+  },
+  {
+    blockType: 'jtagbone',
+    category: 'custom_csr',
+    headerColor: 'orange',
+    label: 'JTAGBone Bridge',
+    defaultInstancePrefix: 'jtagbone',
+    description: 'Onboard JTAG-to-Wishbone debug bridge (0 extra pins, uses Tang Nano 9K USB-JTAG).',
+    subtitle: 'add_jtagbone()',
+    defaultWidth: 162,
+    defaultHeight: 96,
+    defaultProperties: {
+      'Instance Name': 'jtagbone_0',
+      'Chain': 1,
+    },
+    defaultPorts: [
+      { id: 'wb_master', name: 'wb_master', side: 'left', kind: 'wishbone_master' },
     ],
   },
 
@@ -509,6 +925,45 @@ export const BLOCK_CATALOG: LibraryCatalogItem[] = [
     },
     defaultPorts: [
       { id: 'btn_out', name: 'btn_out', side: 'right', kind: 'io' },
+    ],
+  },
+  {
+    blockType: 'pmod_8',
+    category: 'io',
+    headerColor: 'orange',
+    label: 'PMOD Header (8-pin)',
+    defaultInstancePrefix: 'pmod',
+    description: '8-bit LVCMOS33 expansion header mapped to Tang Nano 9K GPIOs.',
+    defaultWidth: 158,
+    defaultHeight: 108,
+    defaultProperties: {
+      'Instance Name': 'pmod_0',
+      'Base Address': '0x82007000',
+      'Width (Bits)': 8,
+      'Direction': 'inout',
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'pmod', name: 'pmod[7:0]', side: 'right', kind: 'io' },
+    ],
+  },
+  {
+    blockType: 'uart_bridge',
+    category: 'io',
+    headerColor: 'orange',
+    label: 'UARTBone Bridge',
+    defaultInstancePrefix: 'uartbone',
+    description: 'External debug UART-to-Wishbone bridge (litex_server compatible).',
+    defaultWidth: 156,
+    defaultHeight: 112,
+    defaultProperties: {
+      'Instance Name': 'uartbone_0',
+      'Baud Rate': 115200,
+    },
+    defaultPorts: [
+      { id: 'wb_master', name: 'wb_master', side: 'left', kind: 'wishbone_master' },
+      { id: 'tx', name: 'tx', side: 'right', kind: 'io' },
+      { id: 'rx', name: 'rx', side: 'right', kind: 'io' },
     ],
   },
 ];
@@ -614,9 +1069,9 @@ export function createDefaultPresetCanvas(projectId: number, variant: 'picorv32'
       height: 142,
       properties: {
         'Instance Name': 'UART_1',
-        'Base Address': '0xF0001000',
+        'Base Address': '0x82003000',
         'Baud Rate': 115200,
-        'FIFO Depth': '16 bytes',
+        'FIFO Depth': '64 bytes',
         'Interrupt Line': 'IRQ 0',
       },
       ports: [
@@ -640,7 +1095,7 @@ export function createDefaultPresetCanvas(projectId: number, variant: 'picorv32'
       height: 102,
       properties: {
         'Instance Name': 'Timer0',
-        'Base Address': '0xF0002000',
+        'Base Address': '0x82002000',
         'Counter Width': '32-bit',
         'Interrupt Line': 'IRQ 1',
       },
@@ -663,7 +1118,7 @@ export function createDefaultPresetCanvas(projectId: number, variant: 'picorv32'
       height: 102,
       properties: {
         'Instance Name': 'PWM_0',
-        'Base Address': '0xF0003000',
+        'Base Address': '0x82002800',
         'Resolution': '16-bit',
         'Default Duty': '50%',
       },
@@ -686,7 +1141,7 @@ export function createDefaultPresetCanvas(projectId: number, variant: 'picorv32'
       height: 102,
       properties: {
         'Instance Name': 'LED_GPIO',
-        'Base Address': '0xF0004000',
+        'Base Address': '0x82001800',
         'Width (Bits)': 3,
         'Polarity': 'Active-Low',
       },
@@ -709,7 +1164,7 @@ export function createDefaultPresetCanvas(projectId: number, variant: 'picorv32'
       height: 118,
       properties: {
         'Instance Name': 'Control_Status_Regs',
-        'Base Address': '0xF0006000',
+        'Base Address': '0x82004000',
         'Ctrl Offset': '0x00',
         'Status Offset': '0x04',
         'Width': '32-bit',
@@ -929,7 +1384,29 @@ export function estimateResources(blocks: SchematicBlock[]): {
         sramBytes += 4_096;
         luts += 2_250;
         break;
+      case 'serv':
+        flashBytes += 12_288;
+        sramBytes += 1_024;
+        luts += 240;
+        break;
+      case 'femtorv':
+        flashBytes += 16_384;
+        sramBytes += 1_024;
+        luts += 620;
+        break;
+      case 'identifier':
+      case 'dna_id':
+        flashBytes += 2_048;
+        luts += 60;
+        break;
+      case 'watchdog':
+      case 'csr_event':
+        flashBytes += 4_096;
+        sramBytes += 256;
+        luts += 130;
+        break;
       case 'uart':
+      case 'uart_bridge':
         flashBytes += 18_432;
         sramBytes += 1_536;
         luts += 320;
@@ -940,12 +1417,32 @@ export function estimateResources(blocks: SchematicBlock[]): {
         luts += 180;
         break;
       case 'pwm':
+      case 'servo':
+      case 'buzzer':
         flashBytes += 10_240;
         sramBytes += 512;
         luts += 210;
         break;
+      case 'rgb_led':
+        flashBytes += 12_288;
+        sramBytes += 512;
+        luts += 340;
+        break;
+      case 'ws2812':
+        flashBytes += 8_192;
+        sramBytes += 512;
+        luts += 260;
+        break;
+      case 'encoder':
+      case 'freq_meter':
+        flashBytes += 8_192;
+        sramBytes += 512;
+        luts += 220;
+        break;
       case 'gpio_out':
       case 'gpio_in':
+      case 'gpio_bidir':
+      case 'pmod_8':
         flashBytes += 6_144;
         sramBytes += 256;
         luts += 95;
@@ -958,9 +1455,36 @@ export function estimateResources(blocks: SchematicBlock[]): {
         break;
       case 'spi_master':
       case 'i2c_master':
+      case 'spi_slave':
+      case 'i2c_slave':
         flashBytes += 14_336;
         sramBytes += 1_024;
         luts += 380;
+        break;
+      case 'uart_aux':
+        flashBytes += 12_288;
+        sramBytes += 1_024;
+        luts += 290;
+        break;
+      case 'i2s_audio':
+        flashBytes += 8_192;
+        sramBytes += 512;
+        luts += 240;
+        break;
+      case 'spi_sdcard':
+        flashBytes += 20_480;
+        sramBytes += 1_024;
+        luts += 420;
+        break;
+      case 'hdmi_video':
+        flashBytes += 28_672;
+        sramBytes += 4_096;
+        luts += 1_150;
+        break;
+      case 'jtagbone':
+        flashBytes += 8_192;
+        sramBytes += 512;
+        luts += 280;
         break;
       case 'memory_map':
         flashBytes += 6_028;

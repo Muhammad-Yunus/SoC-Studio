@@ -1,15 +1,18 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createDefaultPresetCanvas } from '../src/lib/defaultProject.ts';
+import { createPresetCanvas, getPresetInfo } from '../src/lib/presets.ts';
 import type {
   BuildLogEntry,
   FirmwareFile,
   PinMapping,
   Project,
   ProjectCanvasPayload,
+  ProjectPresetId,
+  ProjectVersion,
   SchematicBlock,
   SchematicNet,
+  VersionScope,
 } from '../src/types/soc.ts';
 
 const WORKSPACE_ROOT = path.resolve(process.cwd(), '.workspace');
@@ -115,11 +118,86 @@ export function getDb(): DatabaseSync {
       updated_at TEXT NOT NULL DEFAULT (datetime('now')),
       PRIMARY KEY (project_id, path)
     );
+
+    CREATE TABLE IF NOT EXISTS project_versions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      scope TEXT NOT NULL CHECK(scope IN ('soc', 'firmware')),
+      version_tag TEXT NOT NULL,
+      label TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      file_name TEXT NOT NULL,
+      item_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_project_versions_lookup
+      ON project_versions (project_id, scope, id DESC);
   `);
 
   seedInitialProjects(db);
+  migrateLegacyDefaults(db);
   dbInstance = db;
   return db;
+}
+
+const LEGACY_ADDR_MAP: Record<string, string> = {
+  '0x10000000': '0x01000000',
+  '0xF0001000': '0x82003000',
+  '0xF0002000': '0x82002000',
+  '0xF0003000': '0x82002800',
+  '0xF0004000': '0x82001800',
+  '0xF0004800': '0x82001000',
+  '0xF0005000': '0x82000800',
+  '0xF0005800': '0x82000C00',
+  '0xF0006000': '0x82004000',
+  '0xF0006400': '0x82004400',
+};
+
+function migrateLegacyDefaults(db: DatabaseSync): void {
+  const rows = db
+    .prepare('SELECT project_id, id, block_type, body_lines_json, properties_json FROM schematic_blocks')
+    .all() as Array<{
+    project_id: number;
+    id: string;
+    block_type: string;
+    body_lines_json: string | null;
+    properties_json: string;
+  }>;
+
+  const updateStmt = db.prepare(
+    'UPDATE schematic_blocks SET properties_json = ?, body_lines_json = ? WHERE project_id = ? AND id = ?',
+  );
+
+  for (const row of rows) {
+    let changed = false;
+    let props: Record<string, string | number | boolean> = {};
+    try {
+      props = JSON.parse(row.properties_json) as Record<string, string | number | boolean>;
+    } catch {
+      continue;
+    }
+
+    const baseVal = props['Base Address'];
+    if (typeof baseVal === 'string' && LEGACY_ADDR_MAP[baseVal]) {
+      props['Base Address'] = LEGACY_ADDR_MAP[baseVal];
+      changed = true;
+    }
+
+    if (row.block_type === 'uart' && String(props['FIFO Depth'] ?? '') === '16 bytes') {
+      props['FIFO Depth'] = '64 bytes';
+      changed = true;
+    }
+
+    let nextBodyJson = row.body_lines_json;
+    if (row.body_lines_json && row.body_lines_json.includes('0x10000000')) {
+      nextBodyJson = row.body_lines_json.replace(/0x10000000/g, '0x01000000');
+      changed = true;
+    }
+
+    if (changed) {
+      updateStmt.run(JSON.stringify(props), nextBodyJson, row.project_id, row.id);
+    }
+  }
 }
 
 function seedInitialProjects(db: DatabaseSync): void {
@@ -139,7 +217,7 @@ function seedInitialProjects(db: DatabaseSync): void {
     27000000,
   );
   const id1 = Number(res1.lastInsertRowid);
-  const preset1 = createDefaultPresetCanvas(id1, 'picorv32');
+  const preset1 = createPresetCanvas(id1, 'picorv32');
   saveCanvasInDb(db, id1, preset1.blocks, preset1.nets, preset1.pinMappings);
 
   const res2 = insertProj.run(
@@ -150,7 +228,7 @@ function seedInitialProjects(db: DatabaseSync): void {
     40000000,
   );
   const id2 = Number(res2.lastInsertRowid);
-  const preset2 = createDefaultPresetCanvas(id2, 'vexriscv');
+  const preset2 = createPresetCanvas(id2, 'vexriscv');
   saveCanvasInDb(db, id2, preset2.blocks, preset2.nets, preset2.pinMappings);
 }
 
@@ -222,18 +300,19 @@ export function createProject(
   slug: string,
   targetBoard: string,
   targetFpga: string,
-  preset: 'picorv32' | 'vexriscv' = 'picorv32',
+  preset: ProjectPresetId = 'picorv32',
 ): Project {
   const db = getDb();
+  const presetInfo = getPresetInfo(preset);
   const res = db
     .prepare(
       `INSERT INTO projects (name, slug, target_board, target_fpga, sys_clk_hz)
        VALUES (?, ?, ?, ?, ?)`,
     )
-    .run(name, slug, targetBoard, targetFpga, preset === 'vexriscv' ? 40000000 : 27000000);
+    .run(name, slug, targetBoard, targetFpga, presetInfo.sysClkHz);
 
   const id = Number(res.lastInsertRowid);
-  const initial = createDefaultPresetCanvas(id, preset);
+  const initial = createPresetCanvas(id, presetInfo.id);
   saveCanvasInDb(db, id, initial.blocks, initial.nets, initial.pinMappings);
   return getProjectById(id)!;
 }
@@ -331,13 +410,23 @@ export function saveProjectCanvas(
   nets: SchematicNet[],
   pinMappings: PinMapping[],
   targetBoard?: string,
+  sysClkHz?: number,
 ): void {
   const db = getDb();
   db.exec('BEGIN IMMEDIATE;');
   try {
-    if (targetBoard) {
+    if (targetBoard && typeof sysClkHz === 'number' && Number.isFinite(sysClkHz) && sysClkHz > 0) {
+      db.prepare(
+        `UPDATE projects SET target_board = ?, sys_clk_hz = ?, updated_at = datetime('now') WHERE id = ?`,
+      ).run(targetBoard, Math.round(sysClkHz), projectId);
+    } else if (targetBoard) {
       db.prepare(`UPDATE projects SET target_board = ?, updated_at = datetime('now') WHERE id = ?`).run(
         targetBoard,
+        projectId,
+      );
+    } else if (typeof sysClkHz === 'number' && Number.isFinite(sysClkHz) && sysClkHz > 0) {
+      db.prepare(`UPDATE projects SET sys_clk_hz = ?, updated_at = datetime('now') WHERE id = ?`).run(
+        Math.round(sysClkHz),
         projectId,
       );
     } else {
@@ -520,3 +609,143 @@ export function deleteFirmwareFile(projectId: number, filePath: string): boolean
   return Number(info.changes) > 0;
 }
 
+export function replaceFirmwareFiles(projectId: number, files: FirmwareFile[]): void {
+  const db = getDb();
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    db.prepare(`DELETE FROM firmware_files WHERE project_id = ?`).run(projectId);
+    const insertStmt = db.prepare(
+      `INSERT INTO firmware_files (project_id, path, language, content, readonly, updated_at)
+       VALUES (?, ?, ?, ?, ?, datetime('now'))`,
+    );
+    for (const f of files) {
+      insertStmt.run(projectId, f.path, f.language, f.content, f.readonly ? 1 : 0);
+    }
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+}
+
+export function getNextVersionNumber(projectId: number, scope: VersionScope): number {
+  const db = getDb();
+  const rows = db
+    .prepare(`SELECT version_tag FROM project_versions WHERE project_id = ? AND scope = ?`)
+    .all(projectId, scope) as Array<{ version_tag: string }>;
+  let maxNum = 0;
+  for (const r of rows) {
+    const m = /-v(\d+)$/i.exec(r.version_tag);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  }
+  return maxNum + 1;
+}
+
+export function listProjectVersions(projectId: number, scope?: VersionScope): ProjectVersion[] {
+  const db = getDb();
+  const rows = scope
+    ? (db
+        .prepare(
+          `SELECT id, project_id, scope, version_tag, label, note, file_name, item_count, created_at
+           FROM project_versions
+           WHERE project_id = ? AND scope = ?
+           ORDER BY id DESC`,
+        )
+        .all(projectId, scope) as Array<Record<string, unknown>>)
+    : (db
+        .prepare(
+          `SELECT id, project_id, scope, version_tag, label, note, file_name, item_count, created_at
+           FROM project_versions
+           WHERE project_id = ?
+           ORDER BY id DESC`,
+        )
+        .all(projectId) as Array<Record<string, unknown>>);
+
+  return rows.map((r) => ({
+    id: Number(r.id),
+    projectId: Number(r.project_id),
+    scope: String(r.scope) as VersionScope,
+    versionTag: String(r.version_tag),
+    label: String(r.label),
+    note: String(r.note ?? ''),
+    fileName: String(r.file_name),
+    itemCount: Number(r.item_count),
+    createdAt: String(r.created_at),
+  }));
+}
+
+export function createProjectVersionRecord(
+  projectId: number,
+  scope: VersionScope,
+  versionTag: string,
+  label: string,
+  note: string,
+  fileName: string,
+  itemCount: number,
+): ProjectVersion {
+  const db = getDb();
+  const res = db
+    .prepare(
+      `INSERT INTO project_versions (project_id, scope, version_tag, label, note, file_name, item_count)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(projectId, scope, versionTag, label, note, fileName, itemCount);
+  const id = Number(res.lastInsertRowid);
+  return getProjectVersionById(projectId, id)!;
+}
+
+export function getProjectVersionById(
+  projectId: number,
+  versionId: number,
+): ProjectVersion | null {
+  const db = getDb();
+  const r = db
+    .prepare(
+      `SELECT id, project_id, scope, version_tag, label, note, file_name, item_count, created_at
+       FROM project_versions
+       WHERE project_id = ? AND id = ?`,
+    )
+    .get(projectId, versionId) as Record<string, unknown> | undefined;
+  if (!r) return null;
+  return {
+    id: Number(r.id),
+    projectId: Number(r.project_id),
+    scope: String(r.scope) as VersionScope,
+    versionTag: String(r.version_tag),
+    label: String(r.label),
+    note: String(r.note ?? ''),
+    fileName: String(r.file_name),
+    itemCount: Number(r.item_count),
+    createdAt: String(r.created_at),
+  };
+}
+
+export function deleteProjectVersionRecord(projectId: number, versionId: number): boolean {
+  const db = getDb();
+  const info = db
+    .prepare(`DELETE FROM project_versions WHERE project_id = ? AND id = ?`)
+    .run(projectId, versionId);
+  return Number(info.changes) > 0;
+}
+
+export function resetProjectToPreset(
+  projectId: number,
+  preset: ProjectPresetId,
+): ProjectCanvasPayload | null {
+  const db = getDb();
+  const project = getProjectById(projectId);
+  if (!project) return null;
+
+  const presetInfo = getPresetInfo(preset);
+  const defaults = createPresetCanvas(projectId, presetInfo.id);
+  saveCanvasInDb(db, projectId, defaults.blocks, defaults.nets, defaults.pinMappings);
+  db.prepare(`DELETE FROM firmware_files WHERE project_id = ?`).run(projectId);
+  db.prepare(`UPDATE projects SET sys_clk_hz = ?, updated_at = datetime('now') WHERE id = ?`).run(
+    presetInfo.sysClkHz,
+    projectId,
+  );
+  return getProjectCanvas(projectId);
+}

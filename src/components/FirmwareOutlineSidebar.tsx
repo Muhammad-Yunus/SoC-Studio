@@ -11,15 +11,19 @@ import {
   Variable,
 } from 'lucide-react';
 import { extractOutlineSymbols, type OutlineKind } from '../lib/cAnalyzer.ts';
-import type { FirmwareFile, FirmwareMemoryUsage } from '../types/soc.ts';
+import type { FirmwareFile, FirmwareMemoryUsage, SerialPortInfo } from '../types/soc.ts';
 
 interface FirmwareOutlineSidebarProps {
   activeFile: FirmwareFile | undefined;
   cpuLabel: string;
   sysClkMHz: number;
   sramSizeBytes: number;
+  sramBaseHex?: string;
   memoryUsage: FirmwareMemoryUsage | null;
   serialPorts: string[];
+  portDetails?: SerialPortInfo[];
+  isScanningPorts?: boolean;
+  portsChecked?: boolean;
   selectedPort: string;
   selectedBaud: number;
   binExists: boolean;
@@ -36,8 +40,12 @@ export const FirmwareOutlineSidebar: React.FC<FirmwareOutlineSidebarProps> = ({
   cpuLabel,
   sysClkMHz,
   sramSizeBytes,
+  sramBaseHex = '0x01000000',
   memoryUsage,
   serialPorts,
+  portDetails = [],
+  isScanningPorts = false,
+  portsChecked = false,
   selectedPort,
   selectedBaud,
   binExists,
@@ -184,7 +192,7 @@ export const FirmwareOutlineSidebar: React.FC<FirmwareOutlineSidebarProps> = ({
             {/* SRAM Usage Bar */}
             <div className="space-y-1">
               <div className="flex items-center justify-between text-[10.5px]">
-                <span className="text-slate-500 font-medium">SRAM (0x10000000)</span>
+                <span className="text-slate-500 font-medium">SRAM ({sramBaseHex})</span>
                 <span className="font-mono-tech text-slate-700 tabular-nums">
                   {memoryUsage ? `${sramUsed} / ${sramCap} B (${sramPct}%)` : `${Math.round(sramCap / 1024)} KiB`}
                 </span>
@@ -203,59 +211,115 @@ export const FirmwareOutlineSidebar: React.FC<FirmwareOutlineSidebarProps> = ({
             </div>
 
             {/* UART Serial Port Upload Controls */}
-            <div className="space-y-1.5 pt-1 border-t border-slate-100">
-              <div className="flex items-center justify-between">
-                <label className="text-[10.5px] font-medium text-slate-600">Serial Port (litex_term)</label>
-                <button
-                  type="button"
-                  onClick={onRefreshPorts}
-                  title="Scan COM / ttyUSB ports"
-                  className="text-[10px] text-slate-500 hover:text-slate-800 flex items-center gap-0.5"
-                >
-                  <RefreshCw className="w-2.5 h-2.5" />
-                  <span>Scan</span>
-                </button>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <input
-                  type="text"
-                  list="fw-serial-ports"
-                  value={selectedPort}
-                  onChange={(e) => onSelectPort(e.target.value)}
-                  placeholder="COM10"
-                  className="flex-1 min-w-0 h-[26px] px-2 font-mono-tech text-[11px] bg-white border border-[#D8DCE3] rounded-[3px] focus:outline-none focus:border-[#CE3B34]"
-                />
-                <datalist id="fw-serial-ports">
-                  {serialPorts.map((p) => (
-                    <option key={p} value={p} />
-                  ))}
-                </datalist>
-                <select
-                  value={selectedBaud}
-                  onChange={(e) => onSelectBaud(Number(e.target.value))}
-                  className="w-[74px] h-[26px] px-1 font-mono-tech text-[11px] bg-white border border-[#D8DCE3] rounded-[3px] focus:outline-none focus:border-[#CE3B34]"
-                >
-                  <option value={115200}>115200</option>
-                  <option value={57600}>57600</option>
-                  <option value={38400}>38400</option>
-                  <option value={9600}>9600</option>
-                </select>
-              </div>
-              <button
-                type="button"
-                disabled={isUploading || !binExists || !selectedPort.trim()}
-                onClick={onUploadFirmware}
-                className="w-full h-[28px] flex items-center justify-center gap-1.5 rounded-[4px] bg-[#CE3B34] hover:bg-[#B32F29] disabled:opacity-50 text-white text-[11.5px] font-medium transition-colors"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                <span>{isUploading ? 'Uploading...' : 'Upload via UART'}</span>
-              </button>
-              {!binExists && (
-                <div className="text-[10px] text-slate-400">
-                  Run Build Firmware first to generate firmware.bin.
+            {(() => {
+              const detailMap = new Map(portDetails.map((d) => [d.port.toUpperCase(), d]));
+              const selectedMatch = serialPorts.find((p) =>
+                /^COM\d+$/i.test(p)
+                  ? p.toUpperCase() === selectedPort.trim().toUpperCase()
+                  : p === selectedPort.trim(),
+              );
+              const hasValidPort = Boolean(selectedMatch);
+              const selectedInfo = selectedMatch ? detailMap.get(selectedMatch.toUpperCase()) : undefined;
+              const formatPortOption = (p: string) => {
+                const info = detailMap.get(p.toUpperCase());
+                if (!info?.description) return p;
+                const desc =
+                  info.description.length > 26
+                    ? `${info.description.slice(0, 25)}…`
+                    : info.description;
+                return `${p} — ${desc}`;
+              };
+              return (
+                <div className="space-y-1.5 pt-1 border-t border-slate-100">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="fw-serial-port-select"
+                      className="text-[10.5px] font-medium text-slate-600 flex items-center gap-1.5"
+                    >
+                      <span>Serial Port (litex_term)</span>
+                      {serialPorts.length > 1 && (
+                        <span className="text-[9.5px] font-mono-tech text-slate-500">
+                          {serialPorts.length} found
+                        </span>
+                      )}
+                    </label>
+                    <button
+                      type="button"
+                      disabled={isScanningPorts || isUploading}
+                      onClick={onRefreshPorts}
+                      title="Scan connected COM / ttyUSB ports"
+                      className="text-[10px] text-slate-500 hover:text-slate-800 disabled:opacity-50 flex items-center gap-0.5"
+                    >
+                      <RefreshCw className={`w-2.5 h-2.5 ${isScanningPorts ? 'animate-spin' : ''}`} />
+                      <span>{isScanningPorts ? 'Scanning' : 'Scan'}</span>
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      id="fw-serial-port-select"
+                      value={selectedMatch ?? ''}
+                      disabled={isScanningPorts || serialPorts.length === 0}
+                      onChange={(e) => onSelectPort(e.target.value)}
+                      title={
+                        selectedInfo?.description
+                          ? `${selectedInfo.port} — ${selectedInfo.description}`
+                          : selectedMatch || 'No connected serial port detected'
+                      }
+                      className="flex-1 min-w-0 h-[26px] px-1.5 font-mono-tech text-[11px] bg-white border border-[#D8DCE3] rounded-[3px] text-slate-800 disabled:bg-slate-50 disabled:text-slate-400 focus:outline-none focus:border-[#CE3B34]"
+                    >
+                      {serialPorts.length === 0 ? (
+                        <option value="">
+                          {isScanningPorts ? 'Scanning ports...' : 'No connected port'}
+                        </option>
+                      ) : (
+                        serialPorts.map((p) => (
+                          <option key={p} value={p}>
+                            {formatPortOption(p)}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                    <select
+                      value={selectedBaud}
+                      onChange={(e) => onSelectBaud(Number(e.target.value))}
+                      className="w-[74px] h-[26px] px-1 font-mono-tech text-[11px] bg-white border border-[#D8DCE3] rounded-[3px] focus:outline-none focus:border-[#CE3B34]"
+                    >
+                      <option value={115200}>115200</option>
+                      <option value={57600}>57600</option>
+                      <option value={38400}>38400</option>
+                      <option value={9600}>9600</option>
+                    </select>
+                  </div>
+                  {selectedInfo?.description && (
+                    <div
+                      className="text-[10px] text-slate-500 truncate font-mono-tech"
+                      title={selectedInfo.description}
+                    >
+                      {selectedInfo.description}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isUploading || isScanningPorts || !binExists || !hasValidPort}
+                    onClick={onUploadFirmware}
+                    className="w-full h-[28px] flex items-center justify-center gap-1.5 rounded-[4px] bg-[#CE3B34] hover:bg-[#B32F29] disabled:opacity-50 text-white text-[11.5px] font-medium transition-colors"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{isUploading ? 'Uploading...' : 'Upload via UART'}</span>
+                  </button>
+                  {portsChecked && !isScanningPorts && serialPorts.length === 0 && (
+                    <div className="text-[10px] text-amber-600">
+                      No connected COM port found. Connect the board and click Scan.
+                    </div>
+                  )}
+                  {!binExists && (
+                    <div className="text-[10px] text-slate-400">
+                      Run Build Firmware first to generate firmware.bin.
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              );
+            })()}
           </div>
         )}
       </div>

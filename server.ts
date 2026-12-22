@@ -1,29 +1,67 @@
 import express from 'express';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { createServer as createViteServer } from 'vite';
 import {
+  clearBuildCache,
+  computeGatewareVerilogHash,
+  decideBuildStage,
+  fileExistsNonEmpty,
+  normalizeTargetForRtlHash,
+  parseLitexApiculaScript,
+  readBuildCache,
+  sha256Text,
+  writeBuildCache,
+  type BuildStage,
+} from './server/buildCache.ts';
+import {
   generateSoCArtifacts,
   sanitizeIdentifier,
   validateIdentifierStrict,
 } from './server/codegen.ts';
+import { reconcileBlocksAndPins } from './src/lib/pinAllocation.ts';
+import {
+  inferPresetFromBlocks,
+  isValidPresetId,
+} from './src/lib/presets.ts';
 import {
   createProject,
+  createProjectVersionRecord,
   deleteFirmwareFile,
+  deleteProjectVersionRecord,
   getDb,
+  getNextVersionNumber,
   getProjectById,
   getProjectCanvas,
+  getProjectVersionById,
   getWorkspaceRoot,
   listBuildJobs,
   listFirmwareFiles,
   listProjects,
+  listProjectVersions,
   recordBuildJob,
+  replaceFirmwareFiles,
+  resetProjectToPreset,
   saveProjectCanvas,
   upsertFirmwareFile,
 } from './server/db.ts';
+import {
+  VersionSnapshotError,
+  buildVersionFileName,
+  isValidVersionScope,
+  logVersionEvent,
+  readFirmwareVersionSnapshot,
+  readSocVersionSnapshot,
+  resolveVersionFilePath,
+  sanitizeVersionText,
+  versionSnapshotExists,
+  writeFirmwareVersionSnapshot,
+  writeSocVersionSnapshot,
+} from './server/versions.ts';
 import {
   detectFirmwareLanguage,
   extractSoCParams,
@@ -36,10 +74,13 @@ import {
   generateLitexSystemHeader,
   generateSocConfigHeader,
   parseGccDiagnostics,
+  parseLitexMemoryMap,
   parseSizeOutput,
   validateFirmwarePath,
+  type ParsedLitexMemoryMap,
 } from './server/firmware.ts';
 import type {
+  BuildCacheStatus,
   BuildLogEntry,
   DepCheckItem,
   DepCheckReport,
@@ -50,6 +91,7 @@ import type {
   PinMapping,
   SchematicBlock,
   SchematicNet,
+  SerialPortInfo,
 } from './src/types/soc.ts';
 
 const execFileAsync = promisify(execFile);
@@ -429,6 +471,53 @@ function writeGeneratedArtifactsToSandbox(
   return projectDir;
 }
 
+function normalizeSerialPortName(port: string): string {
+  const trimmed = port.trim();
+  return /^COM\d+$/i.test(trimmed) ? trimmed.toUpperCase() : trimmed;
+}
+
+function compareSerialPorts(a: string, b: string): number {
+  const ma = /^COM(\d+)$/i.exec(a);
+  const mb = /^COM(\d+)$/i.exec(b);
+  if (ma && mb) return Number(ma[1]) - Number(mb[1]);
+  if (ma) return -1;
+  if (mb) return 1;
+  return a.localeCompare(b);
+}
+
+function isLikelyFpgaSerialPort(description?: string, hwid?: string): boolean {
+  const hay = `${description ?? ''} ${hwid ?? ''}`;
+  return /ftdi|ft2232|ft232|bl702|ch34\d|cp210|tang|gowin|sipeed|usb[\s-]*serial|usb[\s-]*to[\s-]*uart|uart bridge|jtag/i.test(
+    hay,
+  );
+}
+
+function cleanPortDescription(port: string, description?: string): string | undefined {
+  if (!description) return undefined;
+  const escapedPort = port.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const cleaned = description
+    .replace(new RegExp(`\\s*\\(${escapedPort}\\)\\s*`, 'gi'), ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || cleaned.toUpperCase() === port.toUpperCase()) return undefined;
+  return cleaned;
+}
+
+function upsertPortDetail(map: Map<string, SerialPortInfo>, info: SerialPortInfo): void {
+  const normalized = normalizeSerialPortName(info.port);
+  if (!normalized || !/^(COM\d+|\/dev\/[a-zA-Z0-9._-]+)$/i.test(normalized)) return;
+  const key = IS_WINDOWS || /^COM\d+$/i.test(normalized) ? normalized.toUpperCase() : normalized;
+  const existing = map.get(key);
+  const description = cleanPortDescription(normalized, info.description) ?? existing?.description;
+  const hwid = (info.hwid && info.hwid !== 'n/a' ? info.hwid.trim() : undefined) ?? existing?.hwid;
+  map.set(key, {
+    port: normalized,
+    description,
+    hwid,
+    isFpgaLikely: isLikelyFpgaSerialPort(description, hwid),
+  });
+}
+
 function scanSerialPorts(): string[] {
   if (IS_WINDOWS) {
     return [];
@@ -436,36 +525,156 @@ function scanSerialPorts(): string[] {
   try {
     const entries = fs.readdirSync('/dev');
     return entries
-      .filter((name) => /^(ttyUSB|ttyACM|ttyS\d)/.test(name))
-      .map((name) => `/dev/${name}`);
+      .filter((name) => /^(ttyUSB|ttyACM|cu\.usb|tty\.usb|ttyS\d)/.test(name))
+      .map((name) => `/dev/${name}`)
+      .sort(compareSerialPorts);
   } catch {
     return [];
   }
 }
 
-async function scanSerialPortsAsync(): Promise<string[]> {
-  if (IS_WINDOWS) {
-    try {
-      const { stdout } = await execFileAsync(
-        'reg',
-        ['query', 'HKLM\\HARDWARE\\DEVICEMAP\\SERIALCOMM'],
-        { timeout: 5000, windowsHide: true },
-      );
-      const ports: string[] = [];
-      for (const line of stdout.split(/\r?\n/)) {
-        const m = /\sREG_SZ\s+(COM\d+)\s*$/i.exec(line);
-        if (m) ports.push(m[1].toUpperCase());
+async function scanPortsWithPython(): Promise<{ ok: boolean; details: SerialPortInfo[] }> {
+  const pythonBin = resolveExecutable(getPythonCandidates());
+  const pyScript = [
+    'import json',
+    'from serial.tools import list_ports',
+    'out = []',
+    'for p in list_ports.comports():',
+    '  out.append({"port": p.device, "description": p.description or "", "hwid": p.hwid or ""})',
+    'print(json.dumps(out))',
+  ].join('\n');
+  try {
+    const { stdout } = await execFileAsync(pythonBin, ['-c', pyScript], {
+      timeout: 6000,
+      windowsHide: true,
+      env: buildToolchainEnv(),
+    });
+    const parsed = JSON.parse(stdout.trim() || '[]') as Array<{
+      port?: string;
+      description?: string;
+      hwid?: string;
+    }>;
+    if (!Array.isArray(parsed)) return { ok: false, details: [] };
+    const details = parsed
+      .filter((item) => typeof item?.port === 'string' && item.port.trim().length > 0)
+      .map((item) => ({
+        port: item.port!.trim(),
+        description: typeof item.description === 'string' ? item.description : undefined,
+        hwid: typeof item.hwid === 'string' ? item.hwid : undefined,
+      }));
+    return { ok: true, details };
+  } catch {
+    return { ok: false, details: [] };
+  }
+}
+
+async function scanWindowsPortsWithPowerShell(): Promise<{ ok: boolean; details: SerialPortInfo[] }> {
+  const psScript = [
+    '$ErrorActionPreference = "SilentlyContinue"',
+    '$dotnet = @([System.IO.Ports.SerialPort]::GetPortNames())',
+    '$pnp = @(Get-CimInstance Win32_PnPEntity -Filter "Name like \'%(COM%)%\'" | ForEach-Object { [PSCustomObject]@{ name = [string]$_.Name; hwid = [string]$_.PNPDeviceID } })',
+    '@{ dotnet = $dotnet; pnp = $pnp } | ConvertTo-Json -Compress -Depth 3',
+  ].join('; ');
+  try {
+    const { stdout } = await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psScript],
+      { timeout: 7000, windowsHide: true },
+    );
+    const trimmed = stdout.trim();
+    if (!trimmed) return { ok: false, details: [] };
+    const parsed = JSON.parse(trimmed) as {
+      dotnet?: string[] | string | null;
+      pnp?: Array<{ name?: string; hwid?: string }> | { name?: string; hwid?: string } | null;
+    };
+    const details: SerialPortInfo[] = [];
+    const dotnetList = Array.isArray(parsed.dotnet)
+      ? parsed.dotnet
+      : typeof parsed.dotnet === 'string'
+        ? [parsed.dotnet]
+        : [];
+    for (const portName of dotnetList) {
+      if (typeof portName === 'string' && /^COM\d+$/i.test(portName.trim())) {
+        details.push({ port: portName.trim().toUpperCase() });
       }
-      return Array.from(new Set(ports)).sort((a, b) => {
-        const na = parseInt(a.replace(/\D/g, ''), 10) || 0;
-        const nb = parseInt(b.replace(/\D/g, ''), 10) || 0;
-        return na - nb;
-      });
-    } catch {
-      return [];
+    }
+    const pnpList = Array.isArray(parsed.pnp)
+      ? parsed.pnp
+      : parsed.pnp && typeof parsed.pnp === 'object'
+        ? [parsed.pnp]
+        : [];
+    for (const item of pnpList) {
+      const name = typeof item?.name === 'string' ? item.name : '';
+      const m = /\((COM\d+)\)/i.exec(name);
+      if (m) {
+        details.push({
+          port: m[1].toUpperCase(),
+          description: name,
+          hwid: typeof item?.hwid === 'string' ? item.hwid : undefined,
+        });
+      }
+    }
+    return { ok: true, details };
+  } catch {
+    return { ok: false, details: [] };
+  }
+}
+
+async function scanWindowsPortsWithRegistry(): Promise<SerialPortInfo[]> {
+  try {
+    const { stdout } = await execFileAsync(
+      'reg',
+      ['query', 'HKLM\\HARDWARE\\DEVICEMAP\\SERIALCOMM'],
+      { timeout: 5000, windowsHide: true },
+    );
+    const details: SerialPortInfo[] = [];
+    for (const line of stdout.split(/\r?\n/)) {
+      const m = /\sREG_SZ\s+(COM\d+)\s*$/i.exec(line);
+      if (m) details.push({ port: m[1].toUpperCase() });
+    }
+    return details;
+  } catch {
+    return [];
+  }
+}
+
+async function scanSerialPortDetailsAsync(): Promise<SerialPortInfo[]> {
+  const byPort = new Map<string, SerialPortInfo>();
+
+  // 1. Cross-platform pyserial (ships with LiteX): gives active ports + description + HWID.
+  const pyResult = await scanPortsWithPython();
+  for (const item of pyResult.details) {
+    upsertPortDetail(byPort, item);
+  }
+
+  if (IS_WINDOWS) {
+    // 2. Windows native PowerShell fallback/enrichment when pyserial is unavailable or returned nothing.
+    if (!pyResult.ok || byPort.size === 0) {
+      const psResult = await scanWindowsPortsWithPowerShell();
+      for (const item of psResult.details) {
+        upsertPortDetail(byPort, item);
+      }
+      // 3. Registry fallback only if both pyserial and PowerShell probes failed.
+      if (!pyResult.ok && !psResult.ok) {
+        const regDetails = await scanWindowsPortsWithRegistry();
+        for (const item of regDetails) {
+          upsertPortDetail(byPort, item);
+        }
+      }
+    }
+  } else if (byPort.size === 0) {
+    // POSIX fallback when pyserial is unavailable or lists nothing.
+    for (const devPath of scanSerialPorts()) {
+      upsertPortDetail(byPort, { port: devPath });
     }
   }
-  return scanSerialPorts();
+
+  return Array.from(byPort.values()).sort((a, b) => compareSerialPorts(a.port, b.port));
+}
+
+async function scanSerialPortsAsync(): Promise<string[]> {
+  const details = await scanSerialPortDetailsAsync();
+  return details.map((d) => d.port);
 }
 
 function getFirmwareDir(slug: string): string {
@@ -491,7 +700,7 @@ function writeFirmwareFilesToDisk(slug: string, files: FirmwareFile[]): string {
 function findRealLitexGeneratedHeaders(
   projectId: number,
   slug: string,
-): { dir: string; headers: Record<string, string> } | null {
+): { dir: string; headers: Record<string, string>; parsedMap: ParsedLitexMemoryMap } | null {
   const safeSlug = sanitizeIdentifier(slug, 'project');
   const projectDir = resolveSafeWorkspacePath(getWorkspaceRoot(), safeSlug);
   const candidates = [
@@ -513,9 +722,23 @@ function findRealLitexGeneratedHeaders(
         if (!entry.isFile() || !/^[a-zA-Z0-9._-]+\.h$/.test(entry.name)) continue;
         headers[entry.name] = fs.readFileSync(path.join(dir, entry.name), 'utf8');
       }
-      if (headers['csr.h']) {
-        return { dir, headers };
+      if (!headers['csr.h']) continue;
+
+      const regionsLdPath = path.join(dir, 'regions.ld');
+      const regionsLd = fs.existsSync(regionsLdPath) ? fs.readFileSync(regionsLdPath, 'utf8') : null;
+      const csrJsonCandidates = [
+        path.join(projectDir, 'generated', 'csr.json'),
+        path.join(path.dirname(path.dirname(path.dirname(dir))), 'generated', 'csr.json'),
+      ];
+      let csrJson: string | null = null;
+      for (const jp of csrJsonCandidates) {
+        if (fs.existsSync(jp)) {
+          csrJson = fs.readFileSync(jp, 'utf8');
+          break;
+        }
       }
+      const parsedMap = parseLitexMemoryMap(headers, { regionsLd, csrJson });
+      return { dir, headers, parsedMap };
     } catch {
       // ignore read failure
     }
@@ -523,9 +746,58 @@ function findRealLitexGeneratedHeaders(
   return null;
 }
 
+function overlayRealAddressesOnBlocks(
+  blocks: SchematicBlock[],
+  parsedMap: ParsedLitexMemoryMap | null | undefined,
+): SchematicBlock[] {
+  if (!parsedMap) return blocks;
+  return blocks.map((b) => {
+    const nextProps = { ...b.properties };
+    let nextBody = b.bodyLines;
+    let changed = false;
+    const instKey = sanitizeIdentifier(b.instanceName, b.blockType).toLowerCase();
+
+    if (b.blockType === 'integrated_rom' && parsedMap.romBaseHex) {
+      if (nextProps['Base Address'] !== parsedMap.romBaseHex) {
+        nextProps['Base Address'] = parsedMap.romBaseHex;
+        changed = true;
+      }
+    } else if (b.blockType === 'integrated_sram' && parsedMap.sramBaseHex) {
+      if (nextProps['Base Address'] !== parsedMap.sramBaseHex) {
+        nextProps['Base Address'] = parsedMap.sramBaseHex;
+        nextBody = nextBody?.map((ln) =>
+          ln.startsWith('Base:') ? `Base: ${parsedMap.sramBaseHex}` : ln,
+        );
+        changed = true;
+      }
+    } else if (b.blockType === 'uart' && parsedMap.csrBases['uart']) {
+      if (nextProps['Base Address'] !== parsedMap.csrBases['uart']) {
+        nextProps['Base Address'] = parsedMap.csrBases['uart'];
+        changed = true;
+      }
+    } else if (b.blockType === 'timer' && parsedMap.csrBases['timer0']) {
+      if (nextProps['Base Address'] !== parsedMap.csrBases['timer0']) {
+        nextProps['Base Address'] = parsedMap.csrBases['timer0'];
+        changed = true;
+      }
+    } else if (b.blockType === 'gpio_out') {
+      const ledAddr = parsedMap.csrBases[instKey] ?? parsedMap.csrBases['led_gpio'];
+      if (ledAddr && nextProps['Base Address'] !== ledAddr) {
+        nextProps['Base Address'] = ledAddr;
+        changed = true;
+      }
+    } else if (parsedMap.csrBases[instKey] && nextProps['Base Address'] !== parsedMap.csrBases[instKey]) {
+      nextProps['Base Address'] = parsedMap.csrBases[instKey];
+      changed = true;
+    }
+
+    return changed ? { ...b, properties: nextProps, bodyLines: nextBody } : b;
+  });
+}
+
 function buildSyncedSupportHeaders(
   params: ReturnType<typeof extractSoCParams>,
-  realGenerated: { dir: string; headers: Record<string, string> } | null,
+  realGenerated: { dir: string; headers: Record<string, string>; parsedMap: ParsedLitexMemoryMap } | null,
 ): FirmwareFile[] {
   const realHeaders = realGenerated?.headers ?? null;
   const files: FirmwareFile[] = [
@@ -581,6 +853,28 @@ function buildSyncedSupportHeaders(
   return files;
 }
 
+function patchStaleLinkerIfNeeded(
+  linkerFile: FirmwareFile | undefined,
+  params: ReturnType<typeof extractSoCParams>,
+): FirmwareFile | null {
+  if (!linkerFile) {
+    return {
+      path: 'linker.ld',
+      language: 'ld',
+      content: generateLinkerScript(params),
+      readonly: false,
+    };
+  }
+  const staleOriginRe = /ORIGIN\s*=\s*0x10000000/i;
+  if (staleOriginRe.test(linkerFile.content) && params.sramBaseHex.toLowerCase() !== '0x10000000') {
+    return {
+      ...linkerFile,
+      content: generateLinkerScript(params),
+    };
+  }
+  return null;
+}
+
 function ensureFirmwareSeeded(projectId: number): { files: FirmwareFile[]; usingRealCsr: boolean; fwDir: string } | null {
   const canvas = getProjectCanvas(projectId);
   if (!canvas) return null;
@@ -592,24 +886,36 @@ function ensureFirmwareSeeded(projectId: number): { files: FirmwareFile[]; using
       canvas.blocks,
       canvas.pinMappings,
       realGenerated?.headers ?? null,
+      realGenerated?.parsedMap ?? null,
     );
     for (const f of defaults) {
       upsertFirmwareFile(projectId, f);
     }
     files = listFirmwareFiles(projectId);
   } else {
-    // Backfill newly added readonly support headers (soc.h, mem.h, system.h, hw/common.h) for existing projects
-    const params = extractSoCParams(canvas.project, canvas.blocks, canvas.pinMappings);
+    // Backfill newly added readonly support headers & fix stale 0x10000000 linker origin for existing projects
+    const params = extractSoCParams(
+      canvas.project,
+      canvas.blocks,
+      canvas.pinMappings,
+      realGenerated?.parsedMap ?? null,
+    );
     const supportHeaders = buildSyncedSupportHeaders(params, realGenerated);
-    const existingPaths = new Set(files.map((f) => f.path));
-    let added = false;
+    const existingByPath = new Map(files.map((f) => [f.path, f]));
+    let changed = false;
     for (const h of supportHeaders) {
-      if (!existingPaths.has(h.path)) {
+      const existing = existingByPath.get(h.path);
+      if (!existing || (existing.readonly && existing.content !== h.content)) {
         upsertFirmwareFile(projectId, h);
-        added = true;
+        changed = true;
       }
     }
-    if (added) {
+    const patchedLinker = patchStaleLinkerIfNeeded(existingByPath.get('linker.ld'), params);
+    if (patchedLinker) {
+      upsertFirmwareFile(projectId, patchedLinker);
+      changed = true;
+    }
+    if (changed) {
       files = listFirmwareFiles(projectId);
     }
   }
@@ -695,15 +1001,108 @@ async function startServer() {
   app.post('/api/projects', (req, res) => {
     try {
       const rawName = String(req.body?.name ?? '').trim();
-      const preset = req.body?.preset === 'vexriscv' ? 'vexriscv' : 'picorv32';
+      const preset = isValidPresetId(req.body?.preset) ? req.body.preset : 'picorv32';
       const targetBoard = String(req.body?.targetBoard ?? 'Sipeed Tang Nano 9K');
       const targetFpga = String(req.body?.targetFpga ?? 'GW1NR-9C');
 
       const safeSlug = validateIdentifierStrict(rawName, 'project name');
+      const dup = listProjects().find((p) => p.slug.toLowerCase() === safeSlug.toLowerCase());
+      if (dup) {
+        res.status(409).json({
+          error: `A project named '${safeSlug}' already exists. Choose a different slug.`,
+        });
+        return;
+      }
       const project = createProject(safeSlug, safeSlug, targetBoard, targetFpga, preset);
+      console.info(`[${new Date().toISOString()}] [Project] Created '${project.slug}'`, {
+        projectId: project.id,
+        preset,
+      });
       res.status(201).json({ project });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      const msg = (err as Error).message;
+      const isUnique = /UNIQUE constraint/i.test(msg);
+      console.warn(`[${new Date().toISOString()}] [Project] Create failed`, { error: msg });
+      res.status(isUnique ? 409 : 400).json({
+        error: isUnique ? 'A project with this slug already exists.' : msg,
+      });
+    }
+  });
+
+  // Reset an existing project back to the latest verified preset (clears stale firmware & build cache)
+  app.post('/api/projects/:id/reset', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid project id' });
+        return;
+      }
+      const existing = getProjectCanvas(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      const inferredPreset = inferPresetFromBlocks(existing.blocks);
+      const preset = isValidPresetId(req.body?.preset) ? req.body.preset : inferredPreset;
+
+      const updated = resetProjectToPreset(id, preset);
+      if (!updated) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+
+      // Remove stale firmware/generated/build artifacts inside sandboxed project folder
+      const safeSlug = sanitizeIdentifier(updated.project.slug, 'project');
+      const projectDir = resolveSafeWorkspacePath(getWorkspaceRoot(), safeSlug);
+      for (const subdir of ['firmware', 'generated', 'build']) {
+        const subPath = resolveSafeWorkspacePath(projectDir, subdir);
+        if (fs.existsSync(subPath)) {
+          fs.rmSync(subPath, { recursive: true, force: true });
+        }
+      }
+      clearBuildCache(projectDir);
+      if (IS_WINDOWS) {
+        const homeDriveRoot = path.parse(os.homedir()).root;
+        for (const shortDir of [
+          path.join(homeDriveRoot, 'ecs_b', `p${id}`),
+          path.join(os.homedir(), '.eb', `p${id}`),
+        ]) {
+          try {
+            if (fs.existsSync(shortDir)) {
+              fs.rmSync(shortDir, { recursive: true, force: true });
+            }
+          } catch {
+            // ignore locked build cache cleanup error
+          }
+        }
+      }
+
+      const generatedFiles = generateSoCArtifacts(
+        updated.project,
+        updated.blocks,
+        updated.nets,
+        updated.pinMappings,
+        null,
+      );
+      fs.mkdirSync(projectDir, { recursive: true });
+      for (const file of generatedFiles) {
+        const outPath = resolveSafeWorkspacePath(projectDir, file.path);
+        fs.mkdirSync(path.dirname(outPath), { recursive: true });
+        fs.writeFileSync(outPath, file.content, 'utf8');
+      }
+
+      console.info(`[${new Date().toISOString()}] [Reset] Reset '${safeSlug}' to preset '${preset}' (versions/ preserved)`);
+      res.json({
+        ...updated,
+        preset,
+        generatedFiles,
+      });
+    } catch (err) {
+      console.error(`[${new Date().toISOString()}] [Reset] Failed`, {
+        projectId: req.params.id,
+        error: (err as Error).message,
+      });
+      res.status(500).json({ error: (err as Error).message });
     }
   });
 
@@ -719,7 +1118,13 @@ async function startServer() {
       res.status(404).json({ error: 'Project not found' });
       return;
     }
-    res.json(payload);
+    const realGenerated = findRealLitexGeneratedHeaders(id, payload.project.slug);
+    const reconciled = reconcileBlocksAndPins(payload.blocks, payload.pinMappings, id);
+    res.json({
+      ...payload,
+      blocks: overlayRealAddressesOnBlocks(reconciled.blocks, realGenerated?.parsedMap ?? null),
+      pinMappings: reconciled.pinMappings,
+    });
   });
 
   app.put('/api/projects/:id/canvas', (req, res) => {
@@ -751,6 +1156,515 @@ async function startServer() {
     }
   });
 
+  function inspectProjectBuildCache(projectId: number): BuildCacheStatus | null {
+    try {
+      const canvas = getProjectCanvas(projectId);
+      if (!canvas) return null;
+      const safeSlug = sanitizeIdentifier(canvas.project.slug, 'project');
+      const projectDir = resolveSafeWorkspacePath(getWorkspaceRoot(), safeSlug);
+      const workspaceBuildDir = resolveSafeWorkspacePath(projectDir, 'build', 'sipeed_tang_nano_9k');
+
+      let shortBuildDir: string | null = null;
+      if (IS_WINDOWS) {
+        const homeDriveRoot = path.parse(os.homedir()).root;
+        for (const dir of [
+          path.join(homeDriveRoot, 'ecs_b', `p${projectId}`),
+          path.join(os.homedir(), '.eb', `p${projectId}`),
+        ]) {
+          if (fs.existsSync(dir)) {
+            shortBuildDir = dir;
+            break;
+          }
+        }
+      }
+
+      const activeBuildDir = shortBuildDir ?? workspaceBuildDir;
+      const activeGatewareDir = path.join(activeBuildDir, 'gateware');
+      const workspaceGatewareDir = path.join(workspaceBuildDir, 'gateware');
+      const effectiveGatewareDir = fs.existsSync(activeGatewareDir)
+        ? activeGatewareDir
+        : workspaceGatewareDir;
+
+      const activeFs = path.join(activeBuildDir, 'gateware', 'sipeed_tang_nano_9k.fs');
+      const workspaceFs = path.join(workspaceBuildDir, 'gateware', 'sipeed_tang_nano_9k.fs');
+      const effectiveFs = fileExistsNonEmpty(activeFs) ? activeFs : workspaceFs;
+
+      const preRealGenerated = findRealLitexGeneratedHeaders(projectId, canvas.project.slug);
+      const artifacts = generateSoCArtifacts(
+        canvas.project,
+        canvas.blocks,
+        canvas.nets,
+        canvas.pinMappings,
+        preRealGenerated?.parsedMap ?? null,
+      );
+      const pyFile = artifacts.find((f) => f.path === 'target_tang_nano_9k.py')?.content ?? '';
+      const cstFile = artifacts.find((f) => f.path === 'tang_nano_9k.cst')?.content ?? '';
+
+      const targetHash = sha256Text(pyFile);
+      const rtlHash = sha256Text(normalizeTargetForRtlHash(pyFile));
+      const cstHash = sha256Text(cstFile);
+
+      const manifest = readBuildCache(projectDir);
+      const decision = decideBuildStage({
+        forceRebuild: false,
+        manifest,
+        targetHash,
+        rtlHash,
+        cstHash,
+        bitstreamPath: effectiveFs,
+        gatewareDir: effectiveGatewareDir,
+      });
+
+      const parsedCmds = parseLitexApiculaScript(effectiveGatewareDir);
+      const resolveGw = (p: string | null | undefined) =>
+        p ? (path.isAbsolute(p) ? p : path.join(effectiveGatewareDir, p)) : null;
+
+      const netlistExists = fileExistsNonEmpty(resolveGw(parsedCmds?.nextpnrInputJson));
+      const routedExists = fileExistsNonEmpty(resolveGw(parsedCmds?.packInputJson));
+      const fsExists = fileExistsNonEmpty(effectiveFs);
+      let fsSize = 0;
+      if (fsExists) {
+        try {
+          fsSize = fs.statSync(effectiveFs).size;
+        } catch (statErr) {
+          console.warn(`[${new Date().toISOString()}] [Cache] statSync race on bitstream`, {
+            projectId,
+            effectiveFs,
+            error: (statErr as Error).message,
+          });
+          fsSize = 0;
+        }
+      }
+
+      const hasCache = Boolean(manifest);
+      const rtlMatches = hasCache && manifest!.rtlHash === rtlHash;
+      const cstMatches = hasCache && manifest!.cstHash === cstHash;
+      const targetMatches = hasCache && manifest!.targetHash === targetHash;
+
+      return {
+        hasCache,
+        lastStage: manifest?.lastStage ?? null,
+        lastDurationSec: manifest?.lastDurationSec ?? null,
+        updatedAt: manifest?.updatedAt ?? null,
+        nextStage: decision.stage,
+        nextReason: decision.reason,
+        stages: {
+          rtl: !hasCache ? 'pending' : rtlMatches ? 'ready' : 'changed',
+          synthesis: !hasCache
+            ? 'pending'
+            : !rtlMatches
+            ? 'changed'
+            : netlistExists
+            ? 'ready'
+            : 'missing',
+          pnr: !hasCache
+            ? 'pending'
+            : !rtlMatches || !cstMatches
+            ? 'changed'
+            : routedExists
+            ? 'ready'
+            : 'missing',
+          bitstream: !hasCache
+            ? fsExists
+              ? 'ready'
+              : 'pending'
+            : targetMatches && cstMatches
+            ? fsExists
+              ? 'ready'
+              : 'missing'
+            : 'changed',
+        },
+        bitstreamSize: fsSize,
+      };
+    } catch (err) {
+      console.error(`[${new Date().toISOString()}] [Cache] Failed to inspect build cache`, {
+        projectId,
+        error: (err as Error).message,
+      });
+      return null;
+    }
+  }
+
+  app.get('/api/projects/:id/build-cache', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid project id' });
+        return;
+      }
+      const cacheStatus = inspectProjectBuildCache(id);
+      if (!cacheStatus) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      res.json({ cacheStatus });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // 3b. Separated Version Snapshots (SoC Design vs Firmware inside .workspace/<slug>/versions/{soc,firmware}/)
+  app.get('/api/projects/:id/versions', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid project id' });
+        return;
+      }
+      const project = getProjectById(id);
+      if (!project) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      const scopeParam = req.query.scope;
+      const scope = isValidVersionScope(scopeParam) ? scopeParam : undefined;
+      if (scopeParam !== undefined && !scope) {
+        res.status(400).json({ error: 'Invalid version scope (expected soc or firmware)' });
+        return;
+      }
+      const safeSlug = sanitizeIdentifier(project.slug, 'project');
+      const projectDir = resolveSafeWorkspacePath(getWorkspaceRoot(), safeSlug);
+      const versions = listProjectVersions(id, scope).map((v) => ({
+        ...v,
+        fileExists: versionSnapshotExists(projectDir, v.scope, v.fileName),
+      }));
+      res.json({
+        versions,
+        folders: {
+          soc: `.workspace/${safeSlug}/versions/soc/`,
+          firmware: `.workspace/${safeSlug}/versions/firmware/`,
+        },
+      });
+    } catch (err) {
+      logVersionEvent('error', 'Failed to list versions', {
+        projectId: req.params.id,
+        error: (err as Error).message,
+      });
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects/:id/versions', (req, res) => {
+    let writtenPath: string | null = null;
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid project id' });
+        return;
+      }
+      const scope = req.body?.scope;
+      if (!isValidVersionScope(scope)) {
+        res.status(400).json({ error: 'Invalid version scope (expected soc or firmware)' });
+        return;
+      }
+      const label = sanitizeVersionText(req.body?.label, 80);
+      if (!label) {
+        res.status(400).json({ error: 'Version label is required' });
+        return;
+      }
+      const note = sanitizeVersionText(req.body?.note, 300);
+
+      const canvas = getProjectCanvas(id);
+      if (!canvas) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      const safeSlug = sanitizeIdentifier(canvas.project.slug, 'project');
+      const projectDir = resolveSafeWorkspacePath(getWorkspaceRoot(), safeSlug);
+      const nextNum = getNextVersionNumber(id, scope);
+      const versionTag = scope === 'soc' ? `soc-v${nextNum}` : `fw-v${nextNum}`;
+      const fileName = buildVersionFileName(versionTag);
+
+      let itemCount = 0;
+      if (scope === 'soc') {
+        const saved = writeSocVersionSnapshot(
+          projectDir,
+          versionTag,
+          label,
+          note,
+          fileName,
+          canvas,
+        );
+        writtenPath = saved.snapshotPath;
+        itemCount = saved.itemCount;
+      } else {
+        ensureFirmwareSeeded(id);
+        const fwFiles = listFirmwareFiles(id);
+        const saved = writeFirmwareVersionSnapshot(
+          projectDir,
+          versionTag,
+          label,
+          note,
+          fileName,
+          canvas.project.slug,
+          fwFiles,
+        );
+        writtenPath = saved.snapshotPath;
+        itemCount = saved.itemCount;
+      }
+
+      let version;
+      try {
+        version = createProjectVersionRecord(
+          id,
+          scope,
+          versionTag,
+          label,
+          note,
+          fileName,
+          itemCount,
+        );
+      } catch (dbErr) {
+        // Roll back orphaned snapshot file if DB insert fails
+        if (writtenPath && fs.existsSync(writtenPath)) {
+          try {
+            fs.unlinkSync(writtenPath);
+          } catch {
+            // ignore rollback unlink failure
+          }
+        }
+        throw dbErr;
+      }
+      logVersionEvent('info', 'Created version record', {
+        projectId: id,
+        scope,
+        versionTag,
+        itemCount,
+      });
+      res.status(201).json({ version: { ...version, fileExists: true } });
+    } catch (err) {
+      const status = err instanceof VersionSnapshotError ? err.statusCode : 500;
+      logVersionEvent('error', 'Failed to save version', {
+        projectId: req.params.id,
+        scope: req.body?.scope,
+        error: (err as Error).message,
+      });
+      res.status(status).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects/:id/versions/:versionId/restore', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const versionId = Number(req.params.versionId);
+      if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(versionId) || versionId <= 0) {
+        res.status(400).json({ error: 'Invalid project or version id' });
+        return;
+      }
+      const project = getProjectById(id);
+      if (!project) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      const version = getProjectVersionById(id, versionId);
+      if (!version) {
+        res.status(404).json({ error: 'Version not found' });
+        return;
+      }
+
+      const safeSlug = sanitizeIdentifier(project.slug, 'project');
+      const projectDir = resolveSafeWorkspacePath(getWorkspaceRoot(), safeSlug);
+
+      if (version.scope === 'soc') {
+        const snapshot = readSocVersionSnapshot(projectDir, version.fileName);
+        const safeBlocks = snapshot.blocks.map((blk) => ({
+          ...blk,
+          id: sanitizeIdentifier(blk.id, 'blk'),
+          instanceName: sanitizeIdentifier(blk.instanceName, 'blk'),
+        }));
+        const safePins = snapshot.pinMappings.map((pin) => ({
+          ...pin,
+          pinLabel: sanitizeIdentifier(pin.pinLabel, 'pin_io'),
+        }));
+        const safeBoard =
+          typeof snapshot.targetBoard === 'string' && snapshot.targetBoard.trim()
+            ? snapshot.targetBoard.trim()
+            : project.targetBoard;
+        const safeClkHz =
+          typeof snapshot.sysClkHz === 'number' && Number.isFinite(snapshot.sysClkHz) && snapshot.sysClkHz > 0
+            ? snapshot.sysClkHz
+            : project.sysClkHz;
+
+        saveProjectCanvas(
+          id,
+          safeBlocks,
+          snapshot.nets,
+          safePins,
+          safeBoard,
+          safeClkHz,
+        );
+        const updatedCanvas = getProjectCanvas(id)!;
+        const realGenerated = findRealLitexGeneratedHeaders(id, updatedCanvas.project.slug);
+        const generatedFiles = generateSoCArtifacts(
+          updatedCanvas.project,
+          updatedCanvas.blocks,
+          updatedCanvas.nets,
+          updatedCanvas.pinMappings,
+          realGenerated?.parsedMap ?? null,
+        );
+        fs.mkdirSync(projectDir, { recursive: true });
+        for (const file of generatedFiles) {
+          const outPath = resolveSafeWorkspacePath(projectDir, file.path);
+          fs.mkdirSync(path.dirname(outPath), { recursive: true });
+          fs.writeFileSync(outPath, file.content, 'utf8');
+        }
+        const cacheStatus = inspectProjectBuildCache(id);
+        logVersionEvent('info', 'Restored SoC Design version', {
+          projectId: id,
+          versionTag: version.versionTag,
+          blocks: updatedCanvas.blocks.length,
+          pins: updatedCanvas.pinMappings.length,
+        });
+        res.json({
+          scope: 'soc',
+          version,
+          canvas: updatedCanvas,
+          generatedFiles,
+          cacheStatus,
+        });
+        return;
+      }
+
+      // Restore Firmware snapshot without touching SoC Design
+      const snapshot = readFirmwareVersionSnapshot(projectDir, version.fileName);
+      const validFiles: FirmwareFile[] = [];
+      for (const f of snapshot.files) {
+        const safePath = validateFirmwarePath(String(f.path ?? ''));
+        if (!safePath) {
+          throw new VersionSnapshotError(
+            `Invalid file path in firmware snapshot: ${String(f.path)}`,
+            422,
+          );
+        }
+        validFiles.push({
+          path: safePath,
+          language: detectFirmwareLanguage(safePath),
+          content: String(f.content ?? ''),
+          readonly: Boolean(f.readonly),
+        });
+      }
+      replaceFirmwareFiles(id, validFiles);
+      const fwDir = getFirmwareDir(project.slug);
+      // Clear stale editable source & header files on disk while strictly preserving include/generated/
+      const restoredSet = new Set(validFiles.map((f) => f.path));
+      const cleanStaleDir = (relDir: string, preserveDirs: string[] = []) => {
+        const absDir = resolveSafeWorkspacePath(fwDir, ...relDir.split('/'));
+        if (!fs.existsSync(absDir)) return;
+        for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+          const childRel = `${relDir}/${entry.name}`;
+          if (preserveDirs.includes(childRel)) continue;
+          if (entry.isDirectory()) {
+            cleanStaleDir(childRel, preserveDirs);
+            try {
+              const childAbs = resolveSafeWorkspacePath(fwDir, ...childRel.split('/'));
+              if (fs.readdirSync(childAbs).length === 0) {
+                fs.rmdirSync(childAbs);
+              }
+            } catch {
+              // ignore non-empty or locked dir cleanup failure
+            }
+          } else if (!restoredSet.has(childRel)) {
+            try {
+              fs.unlinkSync(resolveSafeWorkspacePath(fwDir, ...childRel.split('/')));
+            } catch (unlinkErr) {
+              logVersionEvent('warn', 'Could not remove stale firmware file during restore', {
+                childRel,
+                error: (unlinkErr as Error).message,
+              });
+            }
+          }
+        }
+      };
+      cleanStaleDir('src');
+      cleanStaleDir('include', ['include/generated']);
+      // Remove stale firmware binary outputs so the next flash matches restored code
+      for (const staleBin of ['build/firmware.elf', 'build/firmware.bin']) {
+        const binPath = resolveSafeWorkspacePath(fwDir, ...staleBin.split('/'));
+        if (fs.existsSync(binPath)) {
+          try {
+            fs.unlinkSync(binPath);
+          } catch (unlinkErr) {
+            logVersionEvent('warn', 'Could not remove stale firmware binary during restore', {
+              staleBin,
+              error: (unlinkErr as Error).message,
+            });
+          }
+        }
+      }
+      writeFirmwareFilesToDisk(project.slug, validFiles);
+      logVersionEvent('info', 'Restored firmware version', {
+        projectId: id,
+        versionTag: version.versionTag,
+        files: validFiles.length,
+      });
+      res.json({
+        scope: 'firmware',
+        version,
+        files: listFirmwareFiles(id),
+        binExists: false,
+      });
+    } catch (err) {
+      const status = err instanceof VersionSnapshotError ? err.statusCode : 500;
+      logVersionEvent('error', 'Failed to restore version', {
+        projectId: req.params.id,
+        versionId: req.params.versionId,
+        error: (err as Error).message,
+      });
+      res.status(status).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/projects/:id/versions/:versionId', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const versionId = Number(req.params.versionId);
+      if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(versionId) || versionId <= 0) {
+        res.status(400).json({ error: 'Invalid project or version id' });
+        return;
+      }
+      const project = getProjectById(id);
+      if (!project) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      const version = getProjectVersionById(id, versionId);
+      if (!version) {
+        res.status(404).json({ error: 'Version not found' });
+        return;
+      }
+      const safeSlug = sanitizeIdentifier(project.slug, 'project');
+      const projectDir = resolveSafeWorkspacePath(getWorkspaceRoot(), safeSlug);
+      // Delete DB record first so users can always clean up corrupted/missing entries
+      deleteProjectVersionRecord(id, versionId);
+      try {
+        const filePath = resolveVersionFilePath(projectDir, version.scope, version.fileName);
+        if (fs.existsSync(filePath)) {
+          fs.unlinkSync(filePath);
+        }
+      } catch (fsErr) {
+        logVersionEvent('warn', 'Deleted DB record but could not unlink snapshot file', {
+          projectId: id,
+          versionId,
+          fileName: version.fileName,
+          error: (fsErr as Error).message,
+        });
+      }
+      logVersionEvent('info', 'Deleted version', {
+        projectId: id,
+        scope: version.scope,
+        versionTag: version.versionTag,
+      });
+      res.json({ ok: true, id: versionId });
+    } catch (err) {
+      logVersionEvent('error', 'Failed to delete version', {
+        projectId: req.params.id,
+        versionId: req.params.versionId,
+        error: (err as Error).message,
+      });
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
   // 4. Real Telemetry & Persisted Build History (no mocked UART replies)
   app.get('/api/projects/:id/telemetry', async (req, res) => {
     const id = Number(req.params.id);
@@ -778,12 +1692,14 @@ async function startServer() {
       'sipeed_tang_nano_9k.fs',
     );
     const serialPorts = await scanSerialPortsAsync();
+    const buildCache = inspectProjectBuildCache(id);
     res.json({
       serialPorts,
       bitstreamExists: fs.existsSync(bitstreamPath),
       csrGenerated: Boolean(csrDescriptor),
       csrDescriptor,
       recentBuilds: listBuildJobs(id),
+      buildCache,
     });
   });
 
@@ -909,11 +1825,13 @@ async function startServer() {
         res.status(404).json({ error: 'Project not found' });
         return;
       }
+      const realGenerated = findRealLitexGeneratedHeaders(id, canvas.project.slug);
       const files = generateSoCArtifacts(
         canvas.project,
         canvas.blocks,
         canvas.nets,
         canvas.pinMappings,
+        realGenerated?.parsedMap ?? null,
       );
       const workspaceDir = writeGeneratedArtifactsToSandbox(canvas.project.slug, files);
       res.json({ files, workspaceDir: path.basename(workspaceDir) });
@@ -938,6 +1856,7 @@ async function startServer() {
         modeRaw === 'build_soc'
           ? modeRaw
           : 'build_soc';
+      const forceRebuild = Boolean(req.body?.forceRebuild);
 
       const wantsStream =
         Boolean(req.body?.stream) ||
@@ -1003,6 +1922,7 @@ async function startServer() {
           simulated: false;
           status: 'succeeded' | 'failed';
           missingDependencies?: string[];
+          cacheStage?: BuildStage;
           generatedFiles: GeneratedFile[];
         },
       ) => {
@@ -1057,11 +1977,19 @@ async function startServer() {
           });
           activeChild = child;
 
+          const startedAt = Date.now();
           let timedOut = false;
           const timer = setTimeout(() => {
             timedOut = true;
             try {
-              child.kill('SIGTERM');
+              if (IS_WINDOWS && child.pid) {
+                spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+                  stdio: 'ignore',
+                  windowsHide: true,
+                });
+              } else {
+                child.kill('SIGTERM');
+              }
             } catch {
               // ignore kill errors
             }
@@ -1105,8 +2033,13 @@ async function startServer() {
           child.on('close', (code) => {
             clearTimeout(timer);
             activeChild = null;
+            const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
             if (timedOut) {
-              reject(new Error(`Build timed out after ${Math.round(timeoutMs / 1000)}s`));
+              reject(
+                new Error(
+                  `Build timed out after ${Math.round(timeoutMs / 1000)}s (elapsed ${elapsedSec}s)`,
+                ),
+              );
               return;
             }
             resolve(code ?? 1);
@@ -1114,11 +2047,13 @@ async function startServer() {
         });
 
       pushPhase('Generating LiteX artifacts...');
+      const preRealGenerated = findRealLitexGeneratedHeaders(id, canvas.project.slug);
       const files = generateSoCArtifacts(
         canvas.project,
         canvas.blocks,
         canvas.nets,
         canvas.pinMappings,
+        preRealGenerated?.parsedMap ?? null,
       );
       const projectDir = writeGeneratedArtifactsToSandbox(canvas.project.slug, files);
       writeEvent({ type: 'files', generatedFiles: files });
@@ -1166,7 +2101,8 @@ async function startServer() {
 
         try {
           const scriptPath = resolveSafeWorkspacePath(projectDir, 'target_tang_nano_9k.py');
-          const buildArgs = [scriptPath, '--toolchain', 'apicula', '--build'];
+          const cstPath = resolveSafeWorkspacePath(projectDir, 'tang_nano_9k.cst');
+          const baseBuildArgs = [scriptPath, '--toolchain', 'apicula'];
           let shortBuildDir: string | null = null;
 
           if (IS_WINDOWS) {
@@ -1205,51 +2141,269 @@ async function startServer() {
               }
             }
             if (shortBuildDir) {
-              buildArgs.push('--output-dir', shortBuildDir);
+              baseBuildArgs.push('--output-dir', shortBuildDir);
               pushLog('info', `[Windows] Using short LiteX build dir to avoid MAX_PATH (260): ${shortBuildDir}`);
             }
           }
 
-          pushPhase('Starting LiteX + Apicula synthesis...');
-          pushLog('info', `$ ${pythonBin} ${buildArgs.slice(0).map((a) => (a === scriptPath ? path.basename(a) : a)).join(' ')}`);
-          const exitCode = await runStreamingCommand(
-            pythonBin,
-            buildArgs,
-            projectDir,
-            600_000,
-          );
-          if (exitCode === 0) {
-            if (shortBuildDir) {
-              const destBuildDir = resolveSafeWorkspacePath(projectDir, 'build', 'sipeed_tang_nano_9k');
-              fs.mkdirSync(destBuildDir, { recursive: true });
-              const syncSubdirs = [
-                'gateware',
-                path.join('software', 'include'),
-                path.join('software', 'bios'),
-              ];
-              for (const rel of syncSubdirs) {
-                const srcSub = path.join(shortBuildDir, rel);
-                const dstSub = path.join(destBuildDir, rel);
-                if (fs.existsSync(srcSub)) {
-                  fs.mkdirSync(path.dirname(dstSub), { recursive: true });
-                  fs.cpSync(srcSub, dstSub, { recursive: true, force: true });
-                }
-              }
-              const srcCsrCsv = path.join(shortBuildDir, 'csr.csv');
-              if (fs.existsSync(srcCsrCsv)) {
-                fs.copyFileSync(srcCsrCsv, path.join(destBuildDir, 'csr.csv'));
-              }
-              pushLog('info', `[Workspace] Synced gateware, include, and BIOS outputs into .workspace/${canvas.project.slug}/build/sipeed_tang_nano_9k/`);
-            }
-            pushLog('success', 'Real LiteX + Yosys + nextpnr bitstream synthesis succeeded.');
-            const jobId = recordBuildJob(id, mode, 'succeeded', false, logs);
-            finish(200, { jobId, mode, simulated: false, status: 'succeeded', generatedFiles: files });
-          } else {
-            pushLog('stderr', `Hardware synthesis failed with exit code ${exitCode}.`);
-            const jobId = recordBuildJob(id, mode, 'failed', false, logs);
-            finish(500, { jobId, mode, simulated: false, status: 'failed', generatedFiles: files });
+          const workspaceBuildDir = resolveSafeWorkspacePath(projectDir, 'build', 'sipeed_tang_nano_9k');
+          const activeBuildDir = shortBuildDir ?? workspaceBuildDir;
+          const activeGatewareDir = path.join(activeBuildDir, 'gateware');
+          const workspaceGatewareDir = path.join(workspaceBuildDir, 'gateware');
+          const bitstreamRelPath = path.join('gateware', 'sipeed_tang_nano_9k.fs');
+          const activeBitstreamPath = path.join(activeBuildDir, bitstreamRelPath);
+          const workspaceBitstreamPath = path.join(workspaceBuildDir, bitstreamRelPath);
+
+          let scriptContent = '';
+          let cstContent = '';
+          try {
+            scriptContent = fs.readFileSync(scriptPath, 'utf8');
+            cstContent = fs.existsSync(cstPath) ? fs.readFileSync(cstPath, 'utf8') : '';
+            const fifoMatch = /uart_fifo_depth\s*=\s*(\d+)/.exec(scriptContent);
+            const cpuMatch = /cpu_type\s*=\s*"([^"]+)"/.exec(scriptContent);
+            const sramMatch = /integrated_sram_size\s*=\s*(0x[0-9a-fA-F]+)/.exec(scriptContent);
+            pushLog(
+              'info',
+              `[SoC Config] CPU=${cpuMatch?.[1] ?? 'picorv32'} | uart_fifo_depth=${fifoMatch?.[1] ?? 'default'} | SRAM size=${sramMatch?.[1] ?? '0x4000'}`,
+            );
+          } catch {
+            // ignore preview read error
           }
-          return;
+
+          const targetHash = sha256Text(scriptContent);
+          const rtlHash = sha256Text(normalizeTargetForRtlHash(scriptContent));
+          const cstHash = sha256Text(cstContent);
+
+          if (forceRebuild) {
+            clearBuildCache(projectDir);
+          }
+
+          const existingCache = forceRebuild ? null : readBuildCache(projectDir);
+          const effectiveBitstreamPath = fileExistsNonEmpty(activeBitstreamPath)
+            ? activeBitstreamPath
+            : workspaceBitstreamPath;
+          const effectiveGatewareDir = fs.existsSync(activeGatewareDir)
+            ? activeGatewareDir
+            : workspaceGatewareDir;
+
+          const decision = decideBuildStage({
+            forceRebuild,
+            manifest: existingCache,
+            targetHash,
+            rtlHash,
+            cstHash,
+            bitstreamPath: effectiveBitstreamPath,
+            gatewareDir: effectiveGatewareDir,
+          });
+
+          const syncOutputsToWorkspace = () => {
+            if (!shortBuildDir) return;
+            fs.mkdirSync(workspaceBuildDir, { recursive: true });
+            const syncSubdirs = [
+              'gateware',
+              path.join('software', 'include'),
+              path.join('software', 'bios'),
+            ];
+            for (const rel of syncSubdirs) {
+              const srcSub = path.join(shortBuildDir, rel);
+              const dstSub = path.join(workspaceBuildDir, rel);
+              if (fs.existsSync(srcSub)) {
+                fs.mkdirSync(path.dirname(dstSub), { recursive: true });
+                fs.cpSync(srcSub, dstSub, { recursive: true, force: true });
+              }
+            }
+            const srcCsrCsv = path.join(shortBuildDir, 'csr.csv');
+            if (fs.existsSync(srcCsrCsv)) {
+              fs.copyFileSync(srcCsrCsv, path.join(workspaceBuildDir, 'csr.csv'));
+            }
+            pushLog(
+              'info',
+              `[Workspace] Synced gateware, include, and BIOS outputs into .workspace/${canvas.project.slug}/build/sipeed_tang_nano_9k/`,
+            );
+          };
+
+          const finalizeSuccess = (stage: BuildStage, elapsedSec: number, message: string) => {
+            const finalBitstream = fileExistsNonEmpty(activeBitstreamPath)
+              ? activeBitstreamPath
+              : workspaceBitstreamPath;
+            const finalGateware = fs.existsSync(activeGatewareDir)
+              ? activeGatewareDir
+              : workspaceGatewareDir;
+            const finalSize = fileExistsNonEmpty(finalBitstream) ? fs.statSync(finalBitstream).size : 0;
+            if (finalSize > 0) {
+              writeBuildCache(projectDir, {
+                version: 1,
+                updatedAt: new Date().toISOString(),
+                targetHash,
+                rtlHash,
+                cstHash,
+                verilogHash: computeGatewareVerilogHash(finalGateware) ?? existingCache?.verilogHash ?? null,
+                bitstreamPath: finalBitstream,
+                bitstreamSize: finalSize,
+                lastStage: stage,
+                lastDurationSec: elapsedSec,
+              });
+            }
+            pushLog('success', message);
+            const postRealGenerated = findRealLitexGeneratedHeaders(id, canvas.project.slug);
+            const syncedFiles = postRealGenerated
+              ? generateSoCArtifacts(
+                  canvas.project,
+                  canvas.blocks,
+                  canvas.nets,
+                  canvas.pinMappings,
+                  postRealGenerated.parsedMap,
+                )
+              : files;
+            if (postRealGenerated) {
+              writeGeneratedArtifactsToSandbox(canvas.project.slug, syncedFiles);
+              writeEvent({ type: 'files', generatedFiles: syncedFiles });
+              pushLog(
+                'info',
+                `[Memory Map] Synced from LiteX mem.h/csr.h: ROM ${postRealGenerated.parsedMap.romBaseHex ?? '0x00000000'} | SRAM ${postRealGenerated.parsedMap.sramBaseHex ?? '0x01000000'} | CSR ${postRealGenerated.parsedMap.csrBaseHex ?? '0x82000000'}`,
+              );
+            }
+            const jobId = recordBuildJob(id, mode, 'succeeded', false, logs);
+            finish(200, {
+              jobId,
+              mode,
+              simulated: false,
+              status: 'succeeded',
+              cacheStage: stage,
+              generatedFiles: syncedFiles,
+            });
+          };
+
+          const resolveStageBinary = (rawBin: string): string => {
+            const base = rawBin.replace(/^["']|["']$/g, '');
+            if (path.isAbsolute(base) && fs.existsSync(base)) return base;
+            const stem = base.replace(/\.exe$/i, '');
+            return resolveExecutable(IS_WINDOWS ? [`${stem}.exe`, stem] : [stem, base]);
+          };
+
+          const runIncrementalCommand = async (rawArgs: string[], cwdDir: string, timeoutMs: number) => {
+            const bin = resolveStageBinary(rawArgs[0]);
+            const args = rawArgs.slice(1);
+            pushLog('info', `$ ${path.basename(bin)} ${args.join(' ')}`);
+            return runStreamingCommand(bin, args, cwdDir, timeoutMs);
+          };
+
+          pushLog('info', `[Cache] Strategy: ${decision.stage.toUpperCase()} — ${decision.reason}`);
+          const buildStartedAt = Date.now();
+
+          // Level 0: Exact cache hit — skip everything!
+          if (decision.stage === 'cached') {
+            if (shortBuildDir && !fileExistsNonEmpty(workspaceBitstreamPath) && fileExistsNonEmpty(activeBitstreamPath)) {
+              syncOutputsToWorkspace();
+            }
+            const elapsedSec = Math.max(0, Math.round((Date.now() - buildStartedAt) / 1000));
+            finalizeSuccess(
+              'cached',
+              elapsedSec,
+              `[Cache HIT] Reusing existing bitstream (.fs) — skipped LiteX, Yosys, and nextpnr (${elapsedSec}s). Use Build -> Force Clean Rebuild to rebuild from scratch.`,
+            );
+            return;
+          }
+
+          // Level 1: Bitstream pack only (routed netlist already matches)
+          if (decision.stage === 'pack') {
+            const parsedCmds = parseLitexApiculaScript(effectiveGatewareDir);
+            if (parsedCmds) {
+              pushPhase('Packing cached routed netlist (gowin_pack)...');
+              const packCode = await runIncrementalCommand(parsedCmds.packArgs, effectiveGatewareDir, 120_000);
+              if (packCode === 0 && fileExistsNonEmpty(path.join(effectiveGatewareDir, 'sipeed_tang_nano_9k.fs'))) {
+                if (effectiveGatewareDir === activeGatewareDir) syncOutputsToWorkspace();
+                const elapsedSec = Math.round((Date.now() - buildStartedAt) / 1000);
+                finalizeSuccess(
+                  'pack',
+                  elapsedSec,
+                  `[Cache] Bitstream packed from cached routed netlist in ${elapsedSec}s (skipped Yosys & nextpnr).`,
+                );
+                return;
+              }
+              pushLog('warn', `[Cache] gowin_pack failed (exit ${packCode}) — falling back to full build.`);
+            }
+          }
+
+          // Level 2: Pinout / IO constraint change only -> regenerate .cst (run=False), verify Verilog unchanged, run nextpnr + gowin_pack (skip Yosys!)
+          let runFullBuild = decision.stage === 'full';
+          if (decision.stage === 'pnr_pack' && existingCache?.verilogHash) {
+            pushPhase('Refreshing LiteX constraints (.cst) without synthesis...');
+            pushLog('info', `[Cache] Running LiteX elaboration only (no --build) to regenerate exact .cst...`);
+            const regenCode = await runStreamingCommand(pythonBin, baseBuildArgs, projectDir, 120_000);
+            const newVerilogHash = regenCode === 0 ? computeGatewareVerilogHash(activeGatewareDir) : null;
+            const parsedCmds = regenCode === 0 ? parseLitexApiculaScript(activeGatewareDir) : null;
+            const netlistPath = parsedCmds?.nextpnrInputJson
+              ? path.isAbsolute(parsedCmds.nextpnrInputJson)
+                ? parsedCmds.nextpnrInputJson
+                : path.join(activeGatewareDir, parsedCmds.nextpnrInputJson)
+              : null;
+
+            if (regenCode !== 0) {
+              pushLog('warn', `[Cache] Constraint refresh failed (exit ${regenCode}) — falling back to full build.`);
+              runFullBuild = true;
+            } else if (!newVerilogHash || newVerilogHash !== existingCache.verilogHash) {
+              pushLog('warn', '[Cache] Generated Verilog changed after elaboration — falling back to full build.');
+              runFullBuild = true;
+            } else if (!parsedCmds || !fileExistsNonEmpty(netlistPath)) {
+              pushLog('warn', '[Cache] Cached Yosys JSON netlist missing — falling back to full build.');
+              runFullBuild = true;
+            } else {
+              pushPhase('Skipping Yosys — running nextpnr place & route...');
+              pushLog('info', '[Cache] Verilog matches last synthesis byte-for-byte — skipping Yosys.');
+              const pnrCode = await runIncrementalCommand(parsedCmds.nextpnrArgs, activeGatewareDir, 900_000);
+              if (pnrCode !== 0) {
+                pushLog('stderr', `Place & route failed with exit code ${pnrCode}.`);
+                const jobId = recordBuildJob(id, mode, 'failed', false, logs);
+                finish(500, { jobId, mode, simulated: false, status: 'failed', cacheStage: 'pnr_pack', generatedFiles: files });
+                return;
+              }
+              pushPhase('Packing bitstream (gowin_pack)...');
+              const packCode = await runIncrementalCommand(parsedCmds.packArgs, activeGatewareDir, 120_000);
+              if (packCode !== 0 || !fileExistsNonEmpty(activeBitstreamPath)) {
+                pushLog('stderr', `Bitstream packing failed with exit code ${packCode}.`);
+                const jobId = recordBuildJob(id, mode, 'failed', false, logs);
+                finish(500, { jobId, mode, simulated: false, status: 'failed', cacheStage: 'pnr_pack', generatedFiles: files });
+                return;
+              }
+              syncOutputsToWorkspace();
+              const elapsedSec = Math.round((Date.now() - buildStartedAt) / 1000);
+              finalizeSuccess(
+                'pnr_pack',
+                elapsedSec,
+                `[Cache] Incremental PnR + pack succeeded in ${elapsedSec}s (skipped Yosys synthesis).`,
+              );
+              return;
+            }
+          } else if (decision.stage === 'pack') {
+            runFullBuild = true;
+          }
+
+          if (runFullBuild) {
+            const fullBuildArgs = [...baseBuildArgs, '--build'];
+            pushPhase('Starting full LiteX + Apicula synthesis...');
+            pushLog('info', `$ ${pythonBin} ${fullBuildArgs.map((a) => (a === scriptPath ? path.basename(a) : a)).join(' ')}`);
+            const exitCode = await runStreamingCommand(
+              pythonBin,
+              fullBuildArgs,
+              projectDir,
+              1_800_000,
+            );
+            const buildElapsedSec = Math.round((Date.now() - buildStartedAt) / 1000);
+            if (exitCode === 0) {
+              syncOutputsToWorkspace();
+              finalizeSuccess(
+                'full',
+                buildElapsedSec,
+                `Real LiteX + Yosys + nextpnr bitstream synthesis succeeded in ${buildElapsedSec}s.`,
+              );
+            } else {
+              pushLog('stderr', `Hardware synthesis failed with exit code ${exitCode}.`);
+              const jobId = recordBuildJob(id, mode, 'failed', false, logs);
+              finish(500, { jobId, mode, simulated: false, status: 'failed', cacheStage: 'full', generatedFiles: files });
+            }
+            return;
+          }
         } catch (err) {
           pushLog('stderr', `Hardware synthesis failed: ${(err as Error).message}`);
           const jobId = recordBuildJob(id, mode, 'failed', false, logs);
@@ -1326,8 +2480,9 @@ async function startServer() {
 
   // 7. Firmware SDK workspace endpoints (Vivado -> Xilinx SDK style sub-implementation)
   app.get('/api/projects/:id/firmware/ports', async (_req, res) => {
-    const ports = await scanSerialPortsAsync();
-    res.json({ ports });
+    const portDetails = await scanSerialPortDetailsAsync();
+    const ports = portDetails.map((d) => d.port);
+    res.json({ ports, portDetails, checkedAt: new Date().toISOString() });
   });
 
   app.get('/api/projects/:id/firmware/files', (req, res) => {
@@ -1447,17 +2602,26 @@ async function startServer() {
         return;
       }
       ensureFirmwareSeeded(id);
-      const params = extractSoCParams(canvas.project, canvas.blocks, canvas.pinMappings);
       const realGenerated = findRealLitexGeneratedHeaders(id, canvas.project.slug);
+      const params = extractSoCParams(
+        canvas.project,
+        canvas.blocks,
+        canvas.pinMappings,
+        realGenerated?.parsedMap ?? null,
+      );
 
       const syncedFiles = buildSyncedSupportHeaders(params, realGenerated);
-      if (req.body?.updateLinker) {
-        syncedFiles.push({
-          path: 'linker.ld',
-          language: 'ld',
-          content: generateLinkerScript(params),
-          readonly: false,
-        });
+      const existingLinker = listFirmwareFiles(id).find((f) => f.path === 'linker.ld');
+      const patchedLinker = req.body?.updateLinker
+        ? {
+            path: 'linker.ld',
+            language: 'ld' as const,
+            content: generateLinkerScript(params),
+            readonly: false,
+          }
+        : patchStaleLinkerIfNeeded(existingLinker, params);
+      if (patchedLinker) {
+        syncedFiles.push(patchedLinker);
       }
       for (const f of syncedFiles) {
         upsertFirmwareFile(id, f);
@@ -1467,9 +2631,12 @@ async function startServer() {
       res.json({
         files: listFirmwareFiles(id),
         usingRealCsr: Boolean(realGenerated),
+        sramBaseHex: params.sramBaseHex,
+        csrBaseHex: params.csrBaseHex,
+        sramSizeBytes: params.sramSizeBytes,
         sourcePath: realGenerated
-          ? `LiteX build output (generated/{${syncedNames}})`
-          : 'Schematic CSR generator',
+          ? `LiteX build output (generated/{${syncedNames}}) | SRAM ${params.sramBaseHex}`
+          : `Tang Nano 9K defaults (SRAM ${params.sramBaseHex}, CSR ${params.csrBaseHex})`,
       });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -1508,10 +2675,20 @@ async function startServer() {
         writeEvent({ type: 'log', entry });
       };
 
-      const params = extractSoCParams(canvas.project, canvas.blocks, canvas.pinMappings);
       const realGenerated = findRealLitexGeneratedHeaders(id, canvas.project.slug);
-      // Always sync latest soc_config.h, system.h, hw/common.h, and generated/*.h before compiling
+      const params = extractSoCParams(
+        canvas.project,
+        canvas.blocks,
+        canvas.pinMappings,
+        realGenerated?.parsedMap ?? null,
+      );
+      // Always sync latest soc_config.h, system.h, hw/common.h, generated/*.h, and stale linker.ld origin before compiling
       const syncSet = buildSyncedSupportHeaders(params, realGenerated);
+      const patchedLinker = patchStaleLinkerIfNeeded(
+        listFirmwareFiles(id).find((f) => f.path === 'linker.ld'),
+        params,
+      );
+      if (patchedLinker) syncSet.push(patchedLinker);
       for (const f of syncSet) upsertFirmwareFile(id, f);
       writeFirmwareFilesToDisk(canvas.project.slug, listFirmwareFiles(id));
 
@@ -1536,6 +2713,10 @@ async function startServer() {
       const env = buildToolchainEnv();
       const tools = resolveRiscvToolPair();
       pushLog('info', `[SDK] Compiling ${sourceFiles.join(', ')} (${params.march} / ilp32)`);
+      pushLog(
+        'info',
+        `[SDK] Memory map: ROM ${params.romBaseHex} | SRAM ${params.sramBaseHex} (${Math.round(params.sramSizeBytes / 1024)} KiB) | CSR ${params.csrBaseHex}`,
+      );
       pushLog(
         'info',
         `[SDK] CSR headers: ${
@@ -1684,12 +2865,33 @@ async function startServer() {
         res.status(404).json({ error: 'Project not found' });
         return;
       }
-      const port = String(req.body?.port ?? '').trim();
+      const requestedPort = normalizeSerialPortName(String(req.body?.port ?? ''));
       const baud = Math.max(1200, Math.min(2000000, Number(req.body?.baud ?? 115200) || 115200));
-      if (!/^(COM\d+|\/dev\/[a-zA-Z0-9._-]+)$/.test(port)) {
-        res.status(400).json({ error: 'Invalid serial port. Example: COM10 or /dev/ttyUSB0' });
+      if (!/^(COM\d+|\/dev\/[a-zA-Z0-9._-]+)$/i.test(requestedPort)) {
+        res.status(400).json({ error: 'Invalid serial port. Example: COM3 or /dev/ttyUSB0' });
         return;
       }
+
+      const connectedDetails = await scanSerialPortDetailsAsync();
+      const connectedPorts = connectedDetails.map((d) => d.port);
+      const matchedDetail = connectedDetails.find((d) =>
+        /^COM\d+$/i.test(requestedPort)
+          ? d.port.toUpperCase() === requestedPort.toUpperCase()
+          : d.port === requestedPort,
+      );
+      if (!matchedDetail) {
+        const hint =
+          connectedPorts.length > 0
+            ? `Connected port(s): ${connectedPorts.join(', ')}.`
+            : 'No connected serial ports detected. Check USB cable/driver and click Scan.';
+        res.status(422).json({
+          error: `Serial port ${requestedPort} is not currently connected. ${hint}`,
+          ports: connectedPorts,
+          portDetails: connectedDetails,
+        });
+        return;
+      }
+      const port = matchedDetail.port;
 
       const fwDir = getFirmwareDir(canvas.project.slug);
       const binPath = path.join(fwDir, 'build', 'firmware.bin');
@@ -1720,13 +2922,21 @@ async function startServer() {
         });
       };
 
-      const params = extractSoCParams(canvas.project, canvas.blocks, canvas.pinMappings);
+      const realGenerated = findRealLitexGeneratedHeaders(id, canvas.project.slug);
+      const params = extractSoCParams(
+        canvas.project,
+        canvas.blocks,
+        canvas.pinMappings,
+        realGenerated?.parsedMap ?? null,
+      );
       const env = buildToolchainEnv();
       const pythonBin = resolveExecutable(getPythonCandidates());
+      const pacedUploaderPath = path.resolve(process.cwd(), 'server', 'sfl_upload.py');
+      const usePacedUploader = fs.existsSync(pacedUploaderPath);
       const litexTermCandidate = resolveExecutable(['litex_term']);
       const useDirectTerm = path.isAbsolute(litexTermCandidate) && fs.existsSync(litexTermCandidate);
 
-      const cmd = useDirectTerm ? litexTermCandidate : pythonBin;
+      const cmd = usePacedUploader ? pythonBin : useDirectTerm ? litexTermCandidate : pythonBin;
       const baseArgs = [
         '--serial-boot',
         '--kernel',
@@ -1738,20 +2948,55 @@ async function startServer() {
         '--safe',
         port,
       ];
-      const args = useDirectTerm ? baseArgs : ['-u', '-m', 'litex.tools.litex_term', ...baseArgs];
+      const args = usePacedUploader
+        ? [
+            '-u',
+            pacedUploaderPath,
+            '--port',
+            port,
+            '--baud',
+            String(baud),
+            '--kernel',
+            binPath,
+            '--kernel-adr',
+            params.sramBaseHex,
+            '--chunk-size',
+            '32',
+            '--sub-chunk',
+            '8',
+            '--byte-delay-ms',
+            '1',
+            '--frame-delay-ms',
+            '4',
+            '--wait-timeout',
+            '45',
+            '--post-boot-s',
+            '5',
+          ]
+        : useDirectTerm
+          ? baseArgs
+          : ['-u', '-m', 'litex.tools.litex_term', ...baseArgs];
 
       writeEvent({ type: 'phase', label: `Uploading firmware via ${port} @ ${baud}...` });
       pushLog(
         'info',
         `[UART Upload] Close MobaXterm/PuTTY on ${port}, then press reset button S2 (Pin 3) on Tang Nano 9K to start transfer.`,
       );
+      if (usePacedUploader) {
+        pushLog(
+          'info',
+          `[UART Upload] Using paced SFL mode (chunk=32B, sub=8B, outstanding=1, --kernel-adr ${params.sramBaseHex}) to avoid Windows BL702 ~296B stall.`,
+        );
+      }
       pushLog('info', `$ ${path.basename(cmd)} ${args.join(' ')}`);
 
+      const binSizeBytes = fs.existsSync(binPath) ? fs.statSync(binPath).size : 0;
       let activeProc: ReturnType<typeof spawn> | null = null;
       let uploadCompleted = false;
       let finishedByBoot = false;
       let timedOut = false;
       let lastProgressLine = '';
+      let lastUploadPercent = 0;
       const uploadRunId = Date.now();
       let postBootTimer: ReturnType<typeof setTimeout> | null = null;
       res.on('close', () => {
@@ -1775,22 +3020,35 @@ async function startServer() {
         const timer = setTimeout(() => {
           timedOut = true;
           if (!uploadCompleted) {
-            pushLog(
-              'warn',
-              'litex_term timed out after 45s. Close other serial terminals and press S2 AFTER starting upload.',
-            );
+            if (lastUploadPercent > 0 && lastUploadPercent < 100 && binSizeBytes > 0) {
+              const estBytes = Math.round((binSizeBytes * lastUploadPercent) / 100);
+              pushLog(
+                'warn',
+                `Serial upload stalled at ${lastUploadPercent}% (~${estBytes}/${binSizeBytes} B). Try replugging USB cable (BL702) and verify no other app is reading ${port}.`,
+              );
+            } else {
+              pushLog(
+                'warn',
+                'Serial upload timed out after 60s. Close other serial terminals and press S2 AFTER starting upload.',
+              );
+            }
           }
           try {
             child.kill('SIGTERM');
           } catch {
             // ignore
           }
-        }, 45_000);
+        }, 60_000);
         const handleLine = (kind: 'stdout' | 'stderr', line: string) => {
           const cleaned = stripAnsi(line).trimEnd();
           const trimmed = cleaned.trim();
           if (!trimmed) return;
           if (isProgressBarLine(trimmed)) {
+            const pctMatch = /(\d{1,3})%/.exec(trimmed);
+            if (pctMatch) {
+              const pct = Math.min(100, parseInt(pctMatch[1], 10));
+              if (Number.isFinite(pct) && pct > lastUploadPercent) lastUploadPercent = pct;
+            }
             if (trimmed === lastProgressLine) return;
             lastProgressLine = trimmed;
             pushLog(kind, cleaned, `up_progress_${uploadRunId}_${uploadCompleted ? 'done' : 'active'}`);
@@ -1881,9 +3139,18 @@ async function startServer() {
     }
   });
 
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== 'production') {
+    const hmrConfig =
+      process.env.DISABLE_HMR === 'true'
+        ? false
+        : { server: httpServer };
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: hmrConfig,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1895,7 +3162,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`SoC Studio listening on http://127.0.0.1:${PORT}`);
   });
 }

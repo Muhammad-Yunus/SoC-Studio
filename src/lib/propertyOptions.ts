@@ -127,7 +127,7 @@ const BIT_WIDTH_NUM_OPTIONS: SelectOption[] = [
 const RESET_VECTOR_OPTIONS: SelectOption[] = [
   { value: '0x00000000', label: '0x00000000 (ROM)' },
   { value: '0x20000000', label: '0x20000000 (Flash XIP)' },
-  { value: '0x10000000', label: '0x10000000 (SRAM)' },
+  { value: '0x01000000', label: '0x01000000 (SRAM)' },
 ];
 
 /**
@@ -151,6 +151,25 @@ export function getPropertySelectSchema(
             { value: 'full', label: 'full' },
             { value: 'linux', label: 'linux' },
             { value: 'secure', label: 'secure' },
+          ],
+        };
+      }
+      if (blockType === 'serv') {
+        return {
+          valueType: 'string',
+          options: [
+            { value: 'standard', label: 'standard' },
+            { value: 'with_mdu', label: 'with_mdu' },
+          ],
+        };
+      }
+      if (blockType === 'femtorv') {
+        return {
+          valueType: 'string',
+          options: [
+            { value: 'quark', label: 'quark (RV32I)' },
+            { value: 'tachyon', label: 'tachyon (fast RV32I)' },
+            { value: 'gracilis', label: 'gracilis (RV32IMC)' },
           ],
         };
       }
@@ -274,9 +293,9 @@ export function getPropertySelectSchema(
         ],
       };
 
-    // ---- Data Width (Wishbone Bus vs SPI Master) ----
+    // ---- Data Width (Wishbone Bus vs SPI Master/Slave) ----
     case 'Data Width':
-      if (blockType === 'spi_master') {
+      if (blockType === 'spi_master' || blockType === 'spi_slave') {
         return {
           valueType: 'number',
           options: [
@@ -456,7 +475,7 @@ export function getPropertySelectSchema(
         })),
       };
 
-    // ---- GPIOOut / GPIOIn ----
+    // ---- GPIOOut / GPIOIn / GPIOTristate / PMOD ----
     case 'Width (Bits)': {
       const maxW = blockType === 'gpio_in' ? 6 : 8;
       return {
@@ -522,6 +541,116 @@ export function getPropertySelectSchema(
           { value: '100 kHz', label: '100 kHz (Standard)' },
           { value: '400 kHz', label: '400 kHz (Fast)' },
           { value: '1 MHz', label: '1 MHz (Fast+)' },
+        ],
+      };
+
+    case 'SPI Mode':
+      return {
+        valueType: 'string',
+        options: [
+          { value: 'Mode 0 (CPOL=0, CPHA=0)', label: 'Mode 0 (CPOL=0, CPHA=0)' },
+          { value: 'Mode 1 (CPOL=0, CPHA=1)', label: 'Mode 1 (CPOL=0, CPHA=1)' },
+          { value: 'Mode 2 (CPOL=1, CPHA=0)', label: 'Mode 2 (CPOL=1, CPHA=0)' },
+          { value: 'Mode 3 (CPOL=1, CPHA=1)', label: 'Mode 3 (CPOL=1, CPHA=1)' },
+        ],
+      };
+
+    // ---- WS2812 / FreqMeter / Servo / Buzzer / Watchdog / EventManager ----
+    case 'Color Order':
+      return {
+        valueType: 'string',
+        options: [
+          { value: 'GRB', label: 'GRB (WS2812B)' },
+          { value: 'RGB', label: 'RGB (WS2811)' },
+          { value: 'GRBW', label: 'GRBW (SK6812)' },
+        ],
+      };
+
+    case 'Gate Period':
+      return {
+        valueType: 'string',
+        options: ['10 ms', '100 ms', '1 s'].map((v) => ({ value: v, label: v })),
+      };
+
+    case 'Frame Rate':
+      return {
+        valueType: 'string',
+        options: ['50 Hz', '100 Hz', '333 Hz'].map((v) => ({ value: v, label: v })),
+      };
+
+    case 'Initial Angle':
+      return {
+        valueType: 'string',
+        options: ['0 deg', '45 deg', '90 deg', '135 deg', '180 deg'].map((v) => ({
+          value: v,
+          label: v,
+        })),
+      };
+
+    case 'Action':
+      return {
+        valueType: 'string',
+        options: [
+          { value: 'System Reset', label: 'System Reset' },
+          { value: 'IRQ Only', label: 'IRQ Only' },
+        ],
+      };
+
+    case 'Edge Mode':
+      return {
+        valueType: 'string',
+        options: [
+          { value: 'Rising', label: 'Rising' },
+          { value: 'Falling', label: 'Falling' },
+        ],
+      };
+
+    // ---- Tang Nano 9K Onboard HDMI / MicroSD / I2S / JTAGBone ----
+    case 'Mode':
+      if (blockType === 'hdmi_video') {
+        return {
+          valueType: 'string',
+          options: [
+            { value: 'Text Terminal', label: 'Text Terminal (Console)' },
+            { value: 'Colorbars', label: 'Colorbars (Test Pattern)' },
+          ],
+        };
+      }
+      return null;
+
+    case 'Timings':
+      return {
+        valueType: 'string',
+        options: [
+          { value: '640x480@60Hz', label: '640x480 @ 60Hz (Recommended)' },
+          { value: '800x600@60Hz', label: '800x600 @ 60Hz' },
+        ],
+      };
+
+    case 'SPI Clock (MHz)':
+      return {
+        valueType: 'number',
+        options: [1, 2, 4, 8, 12].map((v) => ({
+          value: String(v),
+          label: `${v} MHz`,
+        })),
+      };
+
+    case 'Sample Rate':
+      return {
+        valueType: 'string',
+        options: ['16 kHz', '22.05 kHz', '44.1 kHz', '48 kHz'].map((v) => ({
+          value: v,
+          label: v,
+        })),
+      };
+
+    case 'Chain':
+      return {
+        valueType: 'number',
+        options: [
+          { value: '1', label: '1 (Default)' },
+          { value: '2', label: '2' },
         ],
       };
 

@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
   Globe,
+  Hand,
   ListTree,
   Maximize2,
   Minus,
@@ -12,25 +13,38 @@ import {
 } from 'lucide-react';
 import { renderCatalogIcon } from './BlockLibrarySidebar.tsx';
 import { BLOCK_CATALOG } from '../lib/defaultProject.ts';
+import {
+  BUS_Y,
+  computeIrqAndCpuTapX,
+  getEffectiveBlockHeight,
+  getEffectivePortSide,
+  getPortPosition,
+  getPortYOffsetInBody,
+  isCpuBlockType,
+} from '../lib/wishboneBus.ts';
 import type {
   HeaderColor,
   LibraryCatalogItem,
   PinMapping,
   SchematicBlock,
   SchematicNet,
+  WishboneBusMetrics,
 } from '../types/soc.ts';
 
-export type CanvasToolMode = 'select' | 'wire' | 'probe' | 'bus';
+export type CanvasToolMode = 'select' | 'pan' | 'wire' | 'probe' | 'bus';
 
 interface SchematicCanvasProps {
   blocks: SchematicBlock[];
   nets: SchematicNet[];
   pinMappings: PinMapping[];
   selectedBlockId: string | null;
+  busSelected: boolean;
+  busMetrics: WishboneBusMetrics;
   highlightedPinId: string | null;
   toolMode: CanvasToolMode;
   onToolModeChange: (mode: CanvasToolMode) => void;
   onSelectBlock: (blockId: string | null) => void;
+  onSelectBus: () => void;
   onMoveBlock: (blockId: string, x: number, y: number) => void;
   onDeleteBlock: (blockId: string) => void;
   onDropLibraryBlock: (item: LibraryCatalogItem, x: number, y: number) => void;
@@ -82,11 +96,12 @@ const HEADER_STYLES: Record<
 
 const CANVAS_WIDTH = 1120;
 const CANVAS_HEIGHT = 640;
-const BUS_Y = 276;
-const BUS_START_X = 68;
-const BUS_END_X = 996;
 const PIN_TAG_WIDTH = 86;
 const PIN_OFFSETS_STORAGE_KEY = 'soc_studio_pin_offsets_v1';
+
+function getPinTagWidth(pin: PinMapping): number {
+  return Math.max(PIN_TAG_WIDTH, Math.round(pin.pinLabel.length * 5.8 + 14));
+}
 
 // Smooth rounded SVG path generator for orthogonal wires & Wishbone bus elbows
 function buildRoundedPath(points: Point[], radius = 8): string {
@@ -135,90 +150,18 @@ function buildRoundedPath(points: Point[], radius = 8): string {
   return d;
 }
 
-// Effective visual height ensures badges & CSR registers never clip even on older saved DB rows
-function getEffectiveBlockHeight(block: SchematicBlock): number {
-  if (block.blockType === 'picorv32' || block.blockType === 'vexriscv') {
-    return Math.max(block.height, 152);
-  }
-  if (block.blockType === 'csr_storage' || block.blockType === 'csr_status') {
-    return Math.max(block.height, 126);
-  }
-  return block.height;
-}
-
-// Align CPU wb_master & interrupts on the LEFT side (matching mockup, eliminating wire crossings behind CPU)
-function getEffectivePortSide(
-  block: SchematicBlock,
-  port: SchematicBlock['ports'][number],
-): SchematicBlock['ports'][number]['side'] {
-  if (
-    (block.blockType === 'picorv32' || block.blockType === 'vexriscv') &&
-    (port.id === 'wb_master' || port.id === 'interrupts')
-  ) {
-    return 'left';
-  }
-  return port.side;
-}
-
-function getPortYOffsetInBody(block: SchematicBlock, portId: string): number {
-  const port = block.ports.find((p) => p.id === portId);
-  if (!port) return 40;
-  const effH = getEffectiveBlockHeight(block);
-  const effSide = getEffectivePortSide(block, port);
-
-  // Explicit clean vertical placement for PicoRV32 / VexRiscv CPU so interrupts sits cleanly above wb_master & 32-bit badge
-  if (block.blockType === 'picorv32' || block.blockType === 'vexriscv') {
-    if (port.id === 'interrupts') return 54;
-    if (port.id === 'wb_master') return 76;
-  }
-
-  // Clean layout for CSRStorage / CSRStatus so nothing clips at bottom
-  if (block.blockType === 'csr_storage' || block.blockType === 'csr_status') {
-    if (port.id === 'wb_slave') return 42;
-    if (port.id === 'ctrl_reg') return 54;
-    if (port.id === 'status_reg') return 74;
-  }
-
-  const sameSide = block.ports.filter((p) => getEffectivePortSide(block, p) === effSide);
-  const idx = Math.max(0, sameSide.findIndex((p) => p.id === portId));
-  const bodyStart = block.subtitle ? 40 : 28;
-  const bodyEndReserve = block.badgeText ? 34 : 14;
-  const avail = Math.max(26, effH - 26 - bodyStart - bodyEndReserve);
-  if (sameSide.length === 1) {
-    return Math.round(bodyStart + avail / 2);
-  }
-  return Math.round(bodyStart + (avail / (sameSide.length - 1)) * idx);
-}
-
-function getPortPosition(block: SchematicBlock, portId: string): Point {
-  const effH = getEffectiveBlockHeight(block);
-  const port = block.ports.find((p) => p.id === portId);
-  if (!port) {
-    return { x: block.x + block.width / 2, y: block.y + effH / 2 };
-  }
-  const effSide = getEffectivePortSide(block, port);
-  if (effSide === 'bottom') {
-    return { x: block.x + block.width / 2, y: block.y + effH };
-  }
-  if (effSide === 'top') {
-    return { x: block.x + block.width / 2, y: block.y };
-  }
-  const py = block.y + 26 + getPortYOffsetInBody(block, portId);
-  return {
-    x: effSide === 'left' ? block.x : block.x + block.width,
-    y: py,
-  };
-}
-
 export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
   blocks,
   nets,
   pinMappings,
   selectedBlockId,
+  busSelected,
+  busMetrics,
   highlightedPinId,
   toolMode,
   onToolModeChange,
   onSelectBlock,
+  onSelectBus,
   onMoveBlock,
   onDeleteBlock,
   onDropLibraryBlock,
@@ -227,6 +170,8 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
   onSelectPin,
 }) => {
   const [zoom, setZoom] = useState(100);
+  const [pan, setPan] = useState<Point>({ x: 0, y: 0 });
+  const [spacePressed, setSpacePressed] = useState(false);
   const [quickSearch, setQuickSearch] = useState('');
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOffset, setDragOffset] = useState<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
@@ -252,20 +197,88 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
   const [panning, setPanning] = useState<{
     startX: number;
     startY: number;
-    scrollLeft: number;
-    scrollTop: number;
+    origPanX: number;
+    origPanY: number;
   } | null>(null);
   const [wireSource, setWireSource] = useState<{ blockId: string; portId: string } | null>(null);
   const [wireHoverPos, setWireHoverPos] = useState<Point | null>(null);
   const [selectedNetId, setSelectedNetId] = useState<string | null>(null);
-  const [busSelected, setBusSelected] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement>(null);
   const didAutoFitRef = useRef(false);
   const didDragRef = useRef(false);
+  const panRef = useRef<Point>(pan);
+  const zoomRef = useRef<number>(zoom);
+  const spaceRef = useRef<boolean>(false);
+
+  panRef.current = pan;
+  zoomRef.current = zoom;
+  spaceRef.current = spacePressed;
 
   const scale = zoom / 100;
   const normalizedSearch = quickSearch.trim().toLowerCase();
+  const busStartX = busMetrics.startX;
+  const busEndX = busMetrics.endX;
+
+  const worldBoundsRef = useRef({ minX: 0, maxX: CANVAS_WIDTH, minY: 0, maxY: CANVAS_HEIGHT });
+  worldBoundsRef.current = {
+    minX: Math.min(0, busStartX - 80, ...blocks.map((b) => b.x - 80)),
+    maxX: Math.max(CANVAS_WIDTH, busEndX + 120, ...blocks.map((b) => b.x + b.width + 180)),
+    minY: Math.min(0, ...blocks.map((b) => b.y - 80)),
+    maxY: Math.max(
+      CANVAS_HEIGHT,
+      ...blocks.map((b) => b.y + getEffectiveBlockHeight(b) + 180),
+    ),
+  };
+
+  const clampPan = useCallback((nx: number, ny: number, s: number): Point => {
+    const vp = viewportRef.current;
+    const vw = vp?.clientWidth ?? 900;
+    const vh = vp?.clientHeight ?? 520;
+    const wb = worldBoundsRef.current;
+    const minX = vw * 0.15 - wb.maxX * s;
+    const maxX = vw * 0.85 - wb.minX * s;
+    const minY = vh * 0.15 - wb.maxY * s;
+    const maxY = vh * 0.85 - wb.minY * s;
+    return {
+      x: Math.min(maxX, Math.max(minX, nx)),
+      y: Math.min(maxY, Math.max(minY, ny)),
+    };
+  }, []);
+
+  const clientToWorld = useCallback((clientX: number, clientY: number): Point => {
+    const vp = viewportRef.current;
+    if (!vp) return { x: 0, y: 0 };
+    const rect = vp.getBoundingClientRect();
+    const s = zoomRef.current / 100;
+    return {
+      x: (clientX - rect.left - panRef.current.x) / s,
+      y: (clientY - rect.top - panRef.current.y) / s,
+    };
+  }, []);
+
+  const zoomAroundPoint = useCallback(
+    (nextZoomRaw: number, clientX?: number, clientY?: number) => {
+      const vp = viewportRef.current;
+      const prevZoom = zoomRef.current;
+      const nextZoom = Math.min(200, Math.max(40, Math.round(nextZoomRaw)));
+      if (nextZoom === prevZoom) return;
+      const prevScale = prevZoom / 100;
+      const nextScale = nextZoom / 100;
+
+      if (vp) {
+        const rect = vp.getBoundingClientRect();
+        const px = clientX !== undefined ? clientX - rect.left : vp.clientWidth / 2;
+        const py = clientY !== undefined ? clientY - rect.top : vp.clientHeight / 2;
+        const worldX = (px - panRef.current.x) / prevScale;
+        const worldY = (py - panRef.current.y) / prevScale;
+        const nextPan = clampPan(px - worldX * nextScale, py - worldY * nextScale, nextScale);
+        setPan(nextPan);
+      }
+      setZoom(nextZoom);
+    },
+    [clampPan],
+  );
 
   // Persist user-dragged pin tag offsets
   useEffect(() => {
@@ -295,14 +308,16 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
       setZoom(100);
       return;
     }
-    const minX = Math.min(BUS_START_X - 16, ...blocks.map((b) => b.x - 24));
-    const maxX = Math.max(BUS_END_X + 16, ...blocks.map((b) => b.x + b.width + 44));
+    let minX = Math.min(busStartX - 24, ...blocks.map((b) => b.x - 24));
+    let maxX = Math.max(busEndX + 24, ...blocks.map((b) => b.x + b.width + 44));
     const minY = Math.min(56, ...blocks.map((b) => b.y - 44));
     let maxY = Math.max(...blocks.map((b) => b.y + getEffectiveBlockHeight(b) + 28));
     for (const b of blocks) {
       const bPins = pinMappings.filter((p) => p.blockId === b.id);
       bPins.forEach((p, idx) => {
         const anchor = getPinAnchor(b, idx, p.id);
+        minX = Math.min(minX, anchor.x - 12);
+        maxX = Math.max(maxX, anchor.x + getPinTagWidth(p) + 16);
         maxY = Math.max(maxY, anchor.y + 24);
       });
     }
@@ -314,22 +329,20 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     const nextScale = Math.min(
       1.1,
       Math.max(
-        0.45,
+        0.4,
         Math.min((vp.clientWidth - padX) / contentW, (vp.clientHeight - padY) / contentH),
       ),
     );
     const nextZoom = Math.round((nextScale * 100) / 5) * 5;
+    const s = nextZoom / 100;
+    const centerX = (minX + maxX) / 2;
+    const centerY = (minY + maxY) / 2;
     setZoom(nextZoom);
-
-    requestAnimationFrame(() => {
-      if (!viewportRef.current) return;
-      const s = nextZoom / 100;
-      const targetLeft = Math.max(0, ((minX + maxX) / 2) * s - viewportRef.current.clientWidth / 2);
-      const targetTop = Math.max(0, minY * s - 16);
-      viewportRef.current.scrollLeft = targetLeft;
-      viewportRef.current.scrollTop = targetTop;
+    setPan({
+      x: Math.round(vp.clientWidth / 2 - centerX * s),
+      y: Math.round(Math.max(12, vp.clientHeight / 2 - centerY * s)),
     });
-  }, [blocks, pinMappings, getPinAnchor]);
+  }, [blocks, busStartX, busEndX, pinMappings, getPinAnchor]);
 
   // Fit once on initial load so the entire schematic is cleanly framed in any viewport size
   useEffect(() => {
@@ -339,54 +352,90 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     }
   }, [blocks.length, fitToCanvas]);
 
-  // Wheel zoom (scroll wheel zooms smoothly toward viewport cursor; Shift+wheel pans horizontally)
+  // Wheel zoom (toward cursor) & Shift+Wheel / horizontal deltaX smooth panning
   useEffect(() => {
     const vp = viewportRef.current;
     if (!vp) return;
     const handleWheel = (e: WheelEvent) => {
-      if (e.shiftKey) return;
+      // Shift+wheel or horizontal trackpad swipe pans canvas left/right/up/down
+      if (e.shiftKey || (Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaX) > 0)) {
+        e.preventDefault();
+        const s = zoomRef.current / 100;
+        const dx = e.shiftKey && Math.abs(e.deltaX) === 0 ? e.deltaY : e.deltaX;
+        const dy = e.shiftKey && Math.abs(e.deltaX) === 0 ? 0 : e.deltaY;
+        setPan((prev) => clampPan(prev.x - dx, prev.y - dy, s));
+        return;
+      }
       e.preventDefault();
       const delta = e.deltaY < 0 ? 8 : -8;
-      const rect = vp.getBoundingClientRect();
-      const pointerX = e.clientX - rect.left;
-      const pointerY = e.clientY - rect.top;
-
-      setZoom((prevZoom) => {
-        const nextZoom = Math.min(200, Math.max(40, prevZoom + delta));
-        if (nextZoom === prevZoom) return prevZoom;
-        const ratio = nextZoom / prevZoom;
-        requestAnimationFrame(() => {
-          vp.scrollLeft = (vp.scrollLeft + pointerX) * ratio - pointerX;
-          vp.scrollTop = (vp.scrollTop + pointerY) * ratio - pointerY;
-        });
-        return nextZoom;
-      });
+      zoomAroundPoint(zoomRef.current + delta, e.clientX, e.clientY);
     };
 
     vp.addEventListener('wheel', handleWheel, { passive: false });
     return () => vp.removeEventListener('wheel', handleWheel);
-  }, []);
+  }, [clampPan, zoomAroundPoint]);
 
-  // Escape cancels active wiring / probe / bus highlights and returns to Select
+  // Spacebar temporary Pan mode & Escape cancel
   useEffect(() => {
+    const isEditable = (el: EventTarget | null) => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+    };
+
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.code === 'Space' && !isEditable(e.target)) {
+        e.preventDefault();
+        setSpacePressed(true);
+        return;
+      }
       if (e.key === 'Escape') {
         setWireSource(null);
         setWireHoverPos(null);
         setSelectedNetId(null);
-        setBusSelected(false);
+        onSelectBlock(null);
         onToolModeChange('select');
       }
     };
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        setSpacePressed(false);
+      }
+    };
+    const handleWindowBlur = () => setSpacePressed(false);
+
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onToolModeChange]);
+    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', handleWindowBlur);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', handleWindowBlur);
+    };
+  }, [onSelectBlock, onToolModeChange]);
+
+  const beginPan = useCallback((clientX: number, clientY: number) => {
+    didDragRef.current = false;
+    setPanning({
+      startX: clientX,
+      startY: clientY,
+      origPanX: panRef.current.x,
+      origPanY: panRef.current.y,
+    });
+  }, []);
 
   const handleMouseDownBlock = (e: React.MouseEvent, block: SchematicBlock) => {
+    if (e.button === 1 || spaceRef.current || toolMode === 'pan') {
+      e.preventDefault();
+      e.stopPropagation();
+      beginPan(e.clientX, e.clientY);
+      return;
+    }
+    if (e.button !== 0) return;
+
     e.stopPropagation();
     didDragRef.current = false;
     setSelectedNetId(null);
-    setBusSelected(false);
     setWireSource(null);
     setWireHoverPos(null);
     onSelectBlock(block.id);
@@ -403,19 +452,15 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
       onToolModeChange('select');
     }
 
-    const vp = viewportRef.current;
-    if (!vp) return;
-    const rect = vp.getBoundingClientRect();
-    const mouseX = (e.clientX - rect.left + vp.scrollLeft) / scale;
-    const mouseY = (e.clientY - rect.top + vp.scrollTop) / scale;
+    const pt = clientToWorld(e.clientX, e.clientY);
     setDraggingId(block.id);
-    setDragOffset({ dx: mouseX - block.x, dy: mouseY - block.y });
+    setDragOffset({ dx: pt.x - block.x, dy: pt.y - block.y });
   };
 
   const handleDoubleClickBlock = (e: React.MouseEvent, block: SchematicBlock) => {
+    if (toolMode === 'pan' || spaceRef.current) return;
     e.stopPropagation();
     setSelectedNetId(null);
-    setBusSelected(false);
     onSelectBlock(block.id);
     onToolModeChange('probe');
     const addr = block.properties['Base Address'] ?? 'N/A';
@@ -425,6 +470,12 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
   };
 
   const handleMouseDownPinTag = (e: React.MouseEvent, pin: PinMapping) => {
+    if (e.button === 1 || spaceRef.current || toolMode === 'pan') {
+      e.preventDefault();
+      e.stopPropagation();
+      beginPan(e.clientX, e.clientY);
+      return;
+    }
     e.stopPropagation();
     didDragRef.current = false;
     const existing = pinOffsets[pin.id] ?? { dx: 0, dy: 0 };
@@ -438,82 +489,89 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
   };
 
   const handleMouseDownViewport = (e: React.MouseEvent) => {
+    if (e.button === 1 || spaceRef.current || toolMode === 'pan') {
+      e.preventDefault();
+      beginPan(e.clientX, e.clientY);
+      return;
+    }
+    if (e.button !== 0) return;
+
     const target = e.target as HTMLElement | SVGElement;
     const isBlankBackground =
       target === viewportRef.current ||
       target.getAttribute?.('data-canvas-bg') === 'true';
     if (!isBlankBackground) return;
 
-    didDragRef.current = false;
-    const vp = viewportRef.current;
-    if (!vp) return;
-    setPanning({
-      startX: e.clientX,
-      startY: e.clientY,
-      scrollLeft: vp.scrollLeft,
-      scrollTop: vp.scrollTop,
-    });
+    beginPan(e.clientX, e.clientY);
   };
 
   const handleMouseMoveCanvas = (e: React.MouseEvent) => {
-    const vp = viewportRef.current;
-    if (!vp) return;
-
-    if (draggingPin) {
-      const dxScreen = e.clientX - draggingPin.startX;
-      const dyScreen = e.clientY - draggingPin.startY;
-      if (Math.abs(dxScreen) > 3 || Math.abs(dyScreen) > 3) {
-        didDragRef.current = true;
-      }
-      const nextDx = Math.round((draggingPin.origDx + dxScreen / scale) / 4) * 4;
-      const nextDy = Math.round((draggingPin.origDy + dyScreen / scale) / 4) * 4;
-      setPinOffsets((prev) => ({
-        ...prev,
-        [draggingPin.pinId]: { dx: nextDx, dy: nextDy },
-      }));
-      return;
+    if (wireSource && !panning && !draggingId && !draggingPin) {
+      setWireHoverPos(clientToWorld(e.clientX, e.clientY));
     }
-
-    if (panning) {
-      const dx = e.clientX - panning.startX;
-      const dy = e.clientY - panning.startY;
-      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
-        didDragRef.current = true;
-      }
-      vp.scrollLeft = panning.scrollLeft - dx;
-      vp.scrollTop = panning.scrollTop - dy;
-      return;
-    }
-
-    if (wireSource) {
-      const rect = vp.getBoundingClientRect();
-      setWireHoverPos({
-        x: (e.clientX - rect.left + vp.scrollLeft) / scale,
-        y: (e.clientY - rect.top + vp.scrollTop) / scale,
-      });
-    }
-
-    if (!draggingId) return;
-    didDragRef.current = true;
-    const rect = vp.getBoundingClientRect();
-    const mouseX = (e.clientX - rect.left + vp.scrollLeft) / scale;
-    const mouseY = (e.clientY - rect.top + vp.scrollTop) / scale;
-    const snappedX = Math.max(16, Math.round((mouseX - dragOffset.dx) / 16) * 16);
-    const snappedY = Math.max(48, Math.round((mouseY - dragOffset.dy) / 16) * 16);
-    onMoveBlock(draggingId, snappedX, snappedY);
   };
 
-  const handleMouseUpCanvas = () => {
-    setDraggingId(null);
-    setDraggingPin(null);
-    setPanning(null);
-  };
+  // Window-level drag listeners so panning/dragging keeps working cleanly even outside viewport bounds
+  useEffect(() => {
+    if (!panning && !draggingId && !draggingPin) return;
+
+    const handleWindowMove = (e: MouseEvent) => {
+      if (draggingPin) {
+        const s = zoomRef.current / 100;
+        const dxScreen = e.clientX - draggingPin.startX;
+        const dyScreen = e.clientY - draggingPin.startY;
+        if (Math.abs(dxScreen) > 3 || Math.abs(dyScreen) > 3) {
+          didDragRef.current = true;
+        }
+        const nextDx = Math.round((draggingPin.origDx + dxScreen / s) / 4) * 4;
+        const nextDy = Math.round((draggingPin.origDy + dyScreen / s) / 4) * 4;
+        setPinOffsets((prev) => ({
+          ...prev,
+          [draggingPin.pinId]: { dx: nextDx, dy: nextDy },
+        }));
+        return;
+      }
+
+      if (panning) {
+        const dx = e.clientX - panning.startX;
+        const dy = e.clientY - panning.startY;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+          didDragRef.current = true;
+        }
+        const s = zoomRef.current / 100;
+        setPan(clampPan(panning.origPanX + dx, panning.origPanY + dy, s));
+        return;
+      }
+
+      if (draggingId) {
+        didDragRef.current = true;
+        const pt = clientToWorld(e.clientX, e.clientY);
+        const snappedX = Math.max(16, Math.round((pt.x - dragOffset.dx) / 16) * 16);
+        const snappedY = Math.max(48, Math.round((pt.y - dragOffset.dy) / 16) * 16);
+        onMoveBlock(draggingId, snappedX, snappedY);
+      }
+    };
+
+    const handleWindowUp = () => {
+      setDraggingId(null);
+      setDraggingPin(null);
+      setPanning(null);
+    };
+
+    window.addEventListener('mousemove', handleWindowMove);
+    window.addEventListener('mouseup', handleWindowUp);
+    return () => {
+      window.removeEventListener('mousemove', handleWindowMove);
+      window.removeEventListener('mouseup', handleWindowUp);
+    };
+  }, [panning, draggingId, draggingPin, dragOffset, clampPan, clientToWorld, onMoveBlock]);
 
   const handleCanvasBackgroundClick = (e: React.MouseEvent) => {
     if (didDragRef.current) {
       didDragRef.current = false;
       return;
     }
+    if (toolMode === 'pan' || spaceRef.current) return;
     const target = e.target as HTMLElement | SVGElement;
     const isBlankBackground =
       target === viewportRef.current ||
@@ -523,7 +581,6 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
       setWireSource(null);
       setWireHoverPos(null);
       setSelectedNetId(null);
-      setBusSelected(false);
       onToolModeChange('select');
     }
   };
@@ -532,24 +589,16 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     e.preventDefault();
     const blockType = e.dataTransfer.getData('application/x-litex-block');
     const item = BLOCK_CATALOG.find((c) => c.blockType === blockType);
-    const vp = viewportRef.current;
-    if (!item || !vp) return;
-    const rect = vp.getBoundingClientRect();
-    const dropX = Math.max(
-      32,
-      Math.round(((e.clientX - rect.left + vp.scrollLeft) / scale - item.defaultWidth / 2) / 16) * 16,
-    );
-    const dropY = Math.max(
-      56,
-      Math.round(((e.clientY - rect.top + vp.scrollTop) / scale - 24) / 16) * 16,
-    );
+    if (!item || !viewportRef.current) return;
+    const pt = clientToWorld(e.clientX, e.clientY);
+    const dropX = Math.max(32, Math.round((pt.x - item.defaultWidth / 2) / 16) * 16);
+    const dropY = Math.max(56, Math.round((pt.y - 24) / 16) * 16);
     onDropLibraryBlock(item, dropX, dropY);
   };
 
   const handlePortClick = (e: React.MouseEvent, block: SchematicBlock, portId: string) => {
     e.stopPropagation();
     setSelectedNetId(null);
-    setBusSelected(false);
     onSelectBlock(block.id);
 
     if (toolMode === 'probe') {
@@ -578,25 +627,21 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     e.stopPropagation();
     setWireSource(null);
     setWireHoverPos(null);
-    onSelectBlock(null);
-    setBusSelected(true);
+    onSelectBus();
     setSelectedNetId(tapNet?.id ?? null);
     onToolModeChange('bus');
 
-    const busNets = nets.filter(
-      (n) => n.fromBlockId === 'bus_wishbone' || n.toBlockId === 'bus_wishbone',
-    );
     if (tapNet) {
       const otherId = tapNet.fromBlockId === 'bus_wishbone' ? tapNet.toBlockId : tapNet.fromBlockId;
       const otherBlk = blocks.find((b) => b.id === otherId);
       const otherPort = tapNet.fromBlockId === 'bus_wishbone' ? tapNet.toPortId : tapNet.fromPortId;
       const baseAddr = otherBlk?.properties['Base Address'] ?? 'N/A';
       onProbeInspect(
-        `[BUS] Wishbone tap: ${otherBlk?.instanceName ?? otherId}.${otherPort} | Base: ${baseAddr} | Total attached: ${busNets.length}`,
+        `[BUS] Wishbone tap: ${otherBlk?.instanceName ?? otherId}.${otherPort} | Base: ${baseAddr} | Length: ${busMetrics.currentLength}px | Attached: ${busMetrics.attachedPorts}`,
       );
     } else {
       onProbeInspect(
-        `[BUS] LiteX Wishbone Interconnect (Crossbar) | 32-bit | 4.0GiB Address Space | ${busNets.length} connected ports`,
+        `[BUS] LiteX Wishbone Interconnect (Crossbar) | 32-bit | 4.0GiB | Length: ${busMetrics.currentLength}px (min ${busMetrics.compactLength}px) | ${busMetrics.attachedPorts} connected ports`,
       );
     }
   };
@@ -605,7 +650,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     e.stopPropagation();
     setWireSource(null);
     setWireHoverPos(null);
-    setBusSelected(false);
+    onSelectBlock(null);
     setSelectedNetId(net.id);
     onToolModeChange('probe');
     const fromBlk = blocks.find((b) => b.id === net.fromBlockId);
@@ -635,8 +680,9 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
       const isDraggingThis = draggingPin?.pinId === pin.id;
 
       // Determine whether tag sits to the right of the port or beneath/left of it for cleanest routing
+      const tagWidth = getPinTagWidth(pin);
       const tagLeftEdge = tagX;
-      const tagRightEdge = tagX + PIN_TAG_WIDTH;
+      const tagRightEdge = tagX + tagWidth;
       const connectLeftSide = tagLeftEdge >= portPos.x + 12;
 
       let wirePts: Point[];
@@ -707,7 +753,6 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                 didDragRef.current = false;
                 return;
               }
-              setBusSelected(false);
               setSelectedNetId(null);
               setWireSource(null);
               setWireHoverPos(null);
@@ -719,7 +764,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
             <rect
               x={tagX}
               y={tagY - 12}
-              width={PIN_TAG_WIDTH}
+              width={tagWidth}
               height={25}
               rx={4}
               fill={isHighlighted || isDraggingThis ? '#FEF2F2' : 'rgba(255,255,255,0.88)'}
@@ -728,7 +773,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
               className="group-hover:stroke-[#CBD5E1] transition-colors"
             />
             <text
-              x={connectLeftSide ? tipAttachX + 5 : tagX + PIN_TAG_WIDTH - 5}
+              x={connectLeftSide ? tipAttachX + 5 : tagX + tagWidth - 5}
               y={tagY - 1}
               textAnchor={connectLeftSide ? 'start' : 'end'}
               className="text-[9.5px] font-semibold fill-slate-800 select-none"
@@ -737,7 +782,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
               {pin.pinLabel}
             </text>
             <text
-              x={connectLeftSide ? tipAttachX + 5 : tagX + PIN_TAG_WIDTH - 5}
+              x={connectLeftSide ? tipAttachX + 5 : tagX + tagWidth - 5}
               y={tagY + 9.5}
               textAnchor={connectLeftSide ? 'start' : 'end'}
               className="text-[8.5px] fill-slate-500 font-mono-tech select-none"
@@ -751,14 +796,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
   };
 
   // Precompute shared clean IRQ vertical corridor between UART and Timer (zero block overlap)
-  const uartBlk = blocks.find((b) => b.blockType === 'uart');
-  const cpuBlk = blocks.find((b) => b.blockType === 'picorv32' || b.blockType === 'vexriscv');
-  const irqTrunkX =
-    uartBlk && cpuBlk
-      ? Math.min(cpuBlk.x - 20, uartBlk.x + uartBlk.width + 8)
-      : 252;
-  const cpuWbTapX = cpuBlk ? Math.max(irqTrunkX + 10, cpuBlk.x - 10) : 262;
-  const irqBusHighwayY = BUS_Y + 26;
+  const { irqTrunkX, cpuWbTapX, irqBusHighwayY } = computeIrqAndCpuTapX(blocks);
 
   return (
     <div className="relative flex-1 h-full overflow-hidden flex flex-col select-none">
@@ -772,6 +810,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
           {(
             [
               { id: 'select', label: 'Select', icon: MousePointer },
+              { id: 'pan', label: 'Pan', icon: Hand },
               { id: 'wire', label: 'Wire', icon: Minus },
               { id: 'probe', label: 'Probe', icon: CircleDot },
               { id: 'bus', label: 'Bus', icon: ListTree },
@@ -787,7 +826,11 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                   onToolModeChange(tool.id);
                   setWireSource(null);
                   setWireHoverPos(null);
-                  setBusSelected(tool.id === 'bus');
+                  if (tool.id === 'bus') {
+                    onSelectBus();
+                  } else if (busSelected) {
+                    onSelectBlock(null);
+                  }
                   if (tool.id !== 'probe' && tool.id !== 'bus') {
                     setSelectedNetId(null);
                   }
@@ -824,52 +867,47 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
         )}
       </div>
 
-      {/* Scrollable / Wheel-Zoomable / Pannable 16px Orthogonal Dotted Grid Viewport */}
+      {/* Infinite Transform-Pannable & Wheel-Zoomable 16px Orthogonal Dotted Grid Viewport */}
       <div
         ref={viewportRef}
         onMouseDown={handleMouseDownViewport}
         onMouseMove={handleMouseMoveCanvas}
-        onMouseUp={handleMouseUpCanvas}
-        onMouseLeave={handleMouseUpCanvas}
         onClick={handleCanvasBackgroundClick}
         onDragOver={(e) => e.preventDefault()}
         onDrop={handleDropFromLibrary}
-        className={`flex-1 overflow-auto schematic-grid-bg relative ${
-          panning ? 'cursor-grabbing' : 'cursor-default'
+        style={{
+          backgroundSize: `${16 * scale}px ${16 * scale}px`,
+          backgroundPosition: `${pan.x}px ${pan.y}px`,
+        }}
+        className={`flex-1 overflow-hidden schematic-grid-bg relative ${
+          panning
+            ? 'cursor-grabbing'
+            : spacePressed || toolMode === 'pan'
+            ? 'cursor-grab'
+            : 'cursor-default'
         }`}
       >
-        {/* Sizing spacer wrapper so native scrollbars match zoomed dimensions */}
         <div
           data-canvas-bg="true"
+          className="relative will-change-transform"
           style={{
-            width: Math.ceil(CANVAS_WIDTH * scale),
-            height: Math.ceil(CANVAS_HEIGHT * scale),
-            position: 'relative',
+            transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`,
+            transformOrigin: '0 0',
+            width: CANVAS_WIDTH,
+            height: CANVAS_HEIGHT,
           }}
         >
-          <div
-            data-canvas-bg="true"
-            className="relative"
-            style={{
-              transform: `scale(${scale})`,
-              transformOrigin: 'top left',
-              width: CANVAS_WIDTH,
-              height: CANVAS_HEIGHT,
-            }}
-          >
             {/* SVG Layer: Rounded Wishbone Crossbar, Orthogonal Nets, Clean IRQ Corridor & Draggable Pin Tags */}
             <svg
               data-canvas-bg="true"
               width={CANVAS_WIDTH}
               height={CANVAS_HEIGHT}
-              className="absolute inset-0 pointer-events-auto"
+              className="absolute inset-0 overflow-visible pointer-events-auto"
             >
               {/* CRG / PLL clock/reset dashed routes horizontally into CPU upper-left (no crossing!) */}
               {(() => {
                 const crg = blocks.find((b) => b.blockType === 'crg_pll');
-                const cpu = blocks.find(
-                  (b) => b.blockType === 'picorv32' || b.blockType === 'vexriscv',
-                );
+                const cpu = blocks.find((b) => isCpuBlockType(b.blockType));
                 if (!crg || !cpu) return null;
                 const pOsc = getPortPosition(crg, 'osc_27m');
                 const pClk = getPortPosition(crg, 'sys_clk');
@@ -927,20 +965,20 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                 );
               })()}
 
-              {/* Central Horizontal Thick Wishbone Interconnect Bus (Click -> auto Bus mode) */}
+              {/* Central Horizontal Thick Wishbone Interconnect Bus (Auto-extending, click -> Bus Properties) */}
               <g className="cursor-pointer" onClick={(e) => handleBusClick(e)}>
                 <line
-                  x1={BUS_START_X}
+                  x1={busStartX}
                   y1={BUS_Y}
-                  x2={BUS_END_X}
+                  x2={busEndX}
                   y2={BUS_Y}
                   stroke="transparent"
                   strokeWidth="16"
                 />
                 <line
-                  x1={BUS_START_X}
+                  x1={busStartX}
                   y1={BUS_Y}
-                  x2={BUS_END_X}
+                  x2={busEndX}
                   y2={BUS_Y}
                   stroke={busSelected ? '#C43E3E' : '#1E3A5F'}
                   strokeWidth={busSelected ? '5' : '4.5'}
@@ -995,7 +1033,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                   }
 
                   const isCpuMaster =
-                    (blk.blockType === 'picorv32' || blk.blockType === 'vexriscv') &&
+                    (blk.blockType === 'picorv32' || blk.blockType === 'vexriscv' || blk.blockType === 'serv') &&
                     portId === 'wb_master';
                   const tapX = isCpuMaster ? cpuWbTapX : p.x - 16;
                   const pts: Point[] =
@@ -1053,7 +1091,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                 const p2 = getPortPosition(toBlk, net.toPortId);
 
                 const isIrq = net.netType === 'irq';
-                if (isIrq && (toBlk.blockType === 'picorv32' || toBlk.blockType === 'vexriscv')) {
+                if (isIrq && isCpuBlockType(toBlk.blockType)) {
                   if (fromBlk.blockType === 'uart') {
                     // Direct clean vertical rise in open gap between UART and Timer up to CPU left interrupts[31:0]
                     const pts: Point[] = [
@@ -1199,18 +1237,18 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
               {blocks.map((blk) => renderPinTagsForBlock(blk))}
             </svg>
 
-            {/* Wishbone Bus Label Tag (Click -> auto Bus mode) */}
+            {/* Wishbone Bus Label Tag centered on dynamic bus span (Click -> auto Bus mode) */}
             <button
               type="button"
               onMouseDown={(e) => e.stopPropagation()}
               onClick={(e) => handleBusClick(e)}
-              className={`absolute bg-white border px-2.5 py-0.5 text-[10.5px] font-semibold tracking-tight shadow-2xs whitespace-nowrap cursor-pointer transition-colors rounded-[4px] ${
+              className={`absolute -translate-x-1/2 bg-white border px-2.5 py-0.5 text-[10.5px] font-semibold tracking-tight shadow-2xs whitespace-nowrap cursor-pointer transition-colors rounded-[4px] ${
                 busSelected
                   ? 'border-[#C43E3E] text-[#C43E3E] bg-[#FEF2F2]'
                   : 'border-[#CBD5E1] text-[#1E293B] hover:border-[#C43E3E]'
               }`}
               style={{
-                left: 382,
+                left: Math.round((busStartX + busEndX) / 2),
                 top: BUS_Y - 12,
               }}
             >
@@ -1378,7 +1416,6 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
               );
             })}
           </div>
-        </div>
       </div>
 
       {/* Bottom-Left Floating Zoom Controls (+, -, Fit, %) */}
@@ -1389,7 +1426,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
       >
         <button
           type="button"
-          onClick={() => setZoom((z) => Math.min(200, z + 10))}
+          onClick={() => zoomAroundPoint(zoom + 10)}
           title="Zoom In (Scroll Up)"
           className="w-full h-[24px] flex items-center justify-center text-slate-600 hover:bg-slate-50 hover:text-slate-900"
         >
@@ -1398,7 +1435,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
         <div className="w-5 border-t border-slate-100" />
         <button
           type="button"
-          onClick={() => setZoom((z) => Math.max(40, z - 10))}
+          onClick={() => zoomAroundPoint(zoom - 10)}
           title="Zoom Out (Scroll Down)"
           className="w-full h-[24px] flex items-center justify-center text-slate-600 hover:bg-slate-50 hover:text-slate-900"
         >
@@ -1416,7 +1453,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
         <div className="w-5 border-t border-slate-100" />
         <button
           type="button"
-          onClick={() => setZoom(100)}
+          onClick={() => zoomAroundPoint(100)}
           title="Reset Zoom to 100%"
           className="w-full h-[22px] flex items-center justify-center text-[10px] font-mono-tech text-slate-600 hover:bg-slate-50"
         >

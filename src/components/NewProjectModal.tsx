@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
 import { X } from 'lucide-react';
+import { PROJECT_PRESETS } from '../lib/presets.ts';
+import type { ProjectPresetId } from '../types/soc.ts';
 
 interface NewProjectModalProps {
   open: boolean;
   onClose: () => void;
-  onCreate: (name: string, preset: 'picorv32' | 'vexriscv') => Promise<void>;
+  onCreate: (name: string, preset: ProjectPresetId) => Promise<void>;
 }
 
 export const NewProjectModal: React.FC<NewProjectModalProps> = ({
@@ -12,12 +14,21 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
   onClose,
   onCreate,
 }) => {
+  const [preset, setPreset] = useState<ProjectPresetId>('picorv32');
   const [name, setName] = useState('litex_tang_nano9k_custom');
-  const [preset, setPreset] = useState<'picorv32' | 'vexriscv'>('picorv32');
+  const [nameTouched, setNameTouched] = useState(false);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   if (!open) return null;
+
+  const handleSelectPreset = (nextId: ProjectPresetId) => {
+    setPreset(nextId);
+    if (!nameTouched) {
+      const found = PROJECT_PRESETS.find((p) => p.id === nextId);
+      if (found) setName(`${found.suggestedSlug}_custom`);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -29,6 +40,7 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
     setSubmitting(true);
     try {
       await onCreate(name.trim(), preset);
+      setNameTouched(false);
       onClose();
     } catch (err) {
       setError((err as Error).message);
@@ -39,8 +51,8 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-black/35 flex items-center justify-center p-4">
-      <div className="w-full max-w-[420px] bg-white border border-[#D8DCE3] rounded-[6px] shadow-xl overflow-hidden">
-        <div className="h-[44px] px-4 border-b border-[#ECEEF2] flex items-center justify-between">
+      <div className="w-full max-w-[640px] max-h-[86vh] bg-white border border-[#D8DCE3] rounded-[6px] shadow-xl flex flex-col overflow-hidden">
+        <div className="h-[44px] px-4 border-b border-[#ECEEF2] flex items-center justify-between shrink-0">
           <h2 className="text-[14px] font-semibold text-slate-900">New Tang Nano 9K SoC Project</h2>
           <button
             type="button"
@@ -51,50 +63,68 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-4 space-y-3.5 text-[12.5px]">
+        <form onSubmit={handleSubmit} className="p-4 space-y-3.5 text-[12.5px] overflow-y-auto">
           <div>
             <label className="block font-medium text-slate-700 mb-1">Project Slug</label>
             <input
               type="text"
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                setName(e.target.value);
+                setNameTouched(true);
+              }}
               className="w-full h-[32px] px-2.5 font-mono-tech border border-[#D8DCE3] rounded-[4px] focus:outline-none focus:border-[#CE3B34]"
             />
           </div>
 
           <div>
-            <label className="block font-medium text-slate-700 mb-1">RISC-V Core Preset</label>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => setPreset('picorv32')}
-                className={`p-2.5 text-left border rounded-[4px] ${
-                  preset === 'picorv32'
-                    ? 'border-[#CE3B34] bg-[#FEF2F2] text-[#C43E3E]'
-                    : 'border-[#D8DCE3] hover:bg-slate-50 text-slate-700'
-                }`}
-              >
-                <div className="font-semibold">PicoRV32</div>
-                <div className="text-[11px] text-slate-500">Compact RV32IMC</div>
-              </button>
-              <button
-                type="button"
-                onClick={() => setPreset('vexriscv')}
-                className={`p-2.5 text-left border rounded-[4px] ${
-                  preset === 'vexriscv'
-                    ? 'border-[#CE3B34] bg-[#FEF2F2] text-[#C43E3E]'
-                    : 'border-[#D8DCE3] hover:bg-slate-50 text-slate-700'
-                }`}
-              >
-                <div className="font-semibold">VexRiscv</div>
-                <div className="text-[11px] text-slate-500">Pipelined Linux/BSP</div>
-              </button>
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="font-medium text-slate-700">
+                Tang Nano 9K Block Preset ({PROJECT_PRESETS.length})
+              </label>
+              <span className="text-[11px] text-slate-400">
+                Zero pin &amp; CSR address conflicts
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {PROJECT_PRESETS.map((p) => {
+                const active = preset === p.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => handleSelectPreset(p.id)}
+                    className={`p-2.5 text-left border rounded-[4px] transition-colors flex flex-col gap-1 ${
+                      active
+                        ? 'border-[#CE3B34] bg-[#FEF2F2]'
+                        : 'border-[#D8DCE3] hover:bg-slate-50 bg-white'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`font-semibold text-[12px] ${
+                          active ? 'text-[#C43E3E]' : 'text-slate-900'
+                        }`}
+                      >
+                        {p.label}
+                      </span>
+                      <span className="font-mono-tech text-[10px] text-slate-500 shrink-0">
+                        {Math.round(p.sysClkHz / 1_000_000)} MHz
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-600 leading-snug">{p.description}</div>
+                    <div className="font-mono-tech text-[10px] text-slate-400 truncate">
+                      {p.highlights.join(' · ')}
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
           {error && <div className="text-[11.5px] text-red-600">{error}</div>}
 
-          <div className="pt-2 flex justify-end gap-2">
+          <div className="pt-2 flex justify-end gap-2 border-t border-slate-100">
             <button
               type="button"
               onClick={onClose}

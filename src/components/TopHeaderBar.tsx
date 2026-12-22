@@ -6,20 +6,66 @@ import {
   Download,
   FileCode2,
   Hammer,
+  History,
   Layers,
   Package,
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Settings,
   TerminalSquare,
   Upload,
   Zap,
   Check,
+  CheckCircle2,
+  Clock,
 } from 'lucide-react';
-import type { Project, WorkspaceMode } from '../types/soc.ts';
+import type {
+  BuildCacheStage,
+  BuildCacheStatus,
+  Project,
+  ProjectPresetId,
+  StageReadiness,
+  WorkspaceMode,
+} from '../types/soc.ts';
 import { TARGET_BOARDS } from '../lib/defaultProject.ts';
+import { PROJECT_PRESETS } from '../lib/presets.ts';
+
+function formatNextHint(stage: BuildCacheStage): string {
+  switch (stage) {
+    case 'cached':
+      return 'Skip all';
+    case 'pack':
+      return 'Pack only';
+    case 'pnr_pack':
+      return 'PnR + Pack';
+    default:
+      return 'Full build';
+  }
+}
+
+function formatLastStage(stage: BuildCacheStage): string {
+  switch (stage) {
+    case 'cached':
+      return 'Cached (up to date)';
+    case 'pack':
+      return 'Pack (.fs)';
+    case 'pnr_pack':
+      return 'PnR + Pack';
+    default:
+      return 'Full build';
+  }
+}
+
+function stageTone(state: StageReadiness): { text: string; Icon: typeof CheckCircle2 } {
+  if (state === 'ready') return { text: 'text-emerald-700', Icon: CheckCircle2 };
+  if (state === 'changed' || state === 'missing') {
+    return { text: 'text-amber-700', Icon: RefreshCw };
+  }
+  return { text: 'text-slate-400', Icon: Clock };
+}
 
 interface TopHeaderBarProps {
   projects: Project[];
@@ -33,14 +79,20 @@ interface TopHeaderBarProps {
   onToggleWorkspaceMode: () => void;
   onSelectProject: (projectId: number) => void;
   onOpenNewProject: () => void;
+  onResetProject: (preset: ProjectPresetId) => void;
   onSelectBoard: (boardId: string) => void;
   onTabChange: (tab: 'design' | 'code') => void;
-  onBuildAction: (mode: 'build_soc' | 'flash_jtag' | 'generate_script') => void;
+  onBuildAction: (
+    mode: 'build_soc' | 'flash_jtag' | 'generate_script',
+    options?: { forceRebuild?: boolean },
+  ) => void;
   onFirmwareAction: (mode: 'build' | 'upload' | 'sync' | 'download_bin' | 'download_elf') => void;
   onDownloadBitstream: () => void;
   onDownloadBundle: () => void;
   onSave: () => void;
+  onOpenVersions: () => void;
   onOpenSettings: () => void;
+  buildCacheStatus?: BuildCacheStatus | null;
 }
 
 export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
@@ -55,6 +107,7 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
   onToggleWorkspaceMode,
   onSelectProject,
   onOpenNewProject,
+  onResetProject,
   onSelectBoard,
   onTabChange,
   onBuildAction,
@@ -62,9 +115,12 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
   onDownloadBitstream,
   onDownloadBundle,
   onSave,
+  onOpenVersions,
   onOpenSettings,
+  buildCacheStatus = null,
 }) => {
   const [projMenuOpen, setProjMenuOpen] = useState(false);
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [boardMenuOpen, setBoardMenuOpen] = useState(false);
   const [buildMenuOpen, setBuildMenuOpen] = useState(false);
 
@@ -74,6 +130,7 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
     const handleClickOutside = (e: MouseEvent) => {
       if (headerRef.current && !headerRef.current.contains(e.target as Node)) {
         setProjMenuOpen(false);
+        setConfirmResetOpen(false);
         setBoardMenuOpen(false);
         setBuildMenuOpen(false);
       }
@@ -155,6 +212,7 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
                 type="button"
                 onClick={() => {
                   setProjMenuOpen(false);
+                  setConfirmResetOpen(false);
                   onOpenNewProject();
                 }}
                 className="w-full text-left px-3 py-1.5 text-[12px] text-[#C43E3E] font-medium hover:bg-[#FEF2F2] flex items-center gap-1.5"
@@ -162,6 +220,53 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
                 <Plus className="w-3.5 h-3.5" />
                 <span>New Tang Nano 9K Project</span>
               </button>
+              <div className="my-1 border-t border-slate-100" />
+              {!confirmResetOpen ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmResetOpen(true)}
+                  className="w-full text-left px-3 py-1.5 text-[12px] text-slate-700 hover:bg-amber-50 hover:text-amber-800 flex items-center gap-1.5"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Reset Project to Preset...</span>
+                </button>
+              ) : (
+                <div className="px-3 py-2 bg-amber-50/70 space-y-1.5">
+                  <div className="text-[11px] font-medium text-amber-900 leading-snug">
+                    Reset <span className="font-mono-tech">{activeProject.slug}</span> &amp; clear stale firmware/build?
+                  </div>
+                  <div className="flex flex-col gap-1 max-h-[220px] overflow-y-auto pr-0.5">
+                    {PROJECT_PRESETS.map((p, idx) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => {
+                          setConfirmResetOpen(false);
+                          setProjMenuOpen(false);
+                          onResetProject(p.id);
+                        }}
+                        className={`w-full text-left px-2 py-1 text-[11px] font-medium rounded-[3px] flex items-center justify-between gap-2 ${
+                          idx === 0
+                            ? 'bg-[#CE3B34] text-white hover:bg-[#B32F29]'
+                            : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span className="truncate">{p.shortLabel}</span>
+                        <span className={`font-mono-tech text-[10px] shrink-0 ${idx === 0 ? 'text-white/80' : 'text-slate-400'}`}>
+                          {Math.round(p.sysClkHz / 1_000_000)}MHz
+                        </span>
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setConfirmResetOpen(false)}
+                      className="w-full text-center py-0.5 text-[11px] text-slate-500 hover:text-slate-800"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -303,9 +408,66 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
           </button>
 
           {buildMenuOpen && (
-            <div className="absolute right-0 top-[34px] w-[240px] bg-white border border-[#D8DCE3] rounded-[4px] shadow-xl py-1 z-50">
+            <div className="absolute right-0 top-[34px] w-[280px] bg-white border border-[#D8DCE3] rounded-[4px] shadow-xl py-1 z-50">
               {workspaceMode === 'soc' ? (
                 <>
+                  {buildCacheStatus && (
+                    <div className="px-3 py-2 mb-1 border-b border-slate-100 bg-slate-50/70">
+                      <div className="flex items-center justify-between text-[10.5px] font-mono-tech mb-1.5">
+                        {(
+                          [
+                            ['RTL', buildCacheStatus.stages.rtl],
+                            ['Synth', buildCacheStatus.stages.synthesis],
+                            ['PnR', buildCacheStatus.stages.pnr],
+                            ['.fs', buildCacheStatus.stages.bitstream],
+                          ] as const
+                        ).map(([label, state], idx) => {
+                          const { text, Icon } = stageTone(state);
+                          return (
+                            <React.Fragment key={label}>
+                              {idx > 0 && <span className="text-slate-300">→</span>}
+                              <span
+                                className={`flex items-center gap-0.5 font-medium ${text}`}
+                                title={`${label}: ${state}`}
+                              >
+                                <Icon className="w-3 h-3 shrink-0" />
+                                <span>{label}</span>
+                              </span>
+                            </React.Fragment>
+                          );
+                        })}
+                      </div>
+                      <div className="space-y-0.5 text-[10.5px] font-mono-tech leading-snug">
+                        <div className="text-slate-600 truncate">
+                          <span className="text-slate-400">Last:</span>{' '}
+                          {buildCacheStatus.lastStage
+                            ? `${formatLastStage(buildCacheStatus.lastStage)}${
+                                buildCacheStatus.lastDurationSec !== null
+                                  ? ` (${Math.round(buildCacheStatus.lastDurationSec)}s)`
+                                  : ''
+                              }`
+                            : 'None yet'}
+                        </div>
+                        <div
+                          className={`truncate ${
+                            buildCacheStatus.nextStage === 'cached'
+                              ? 'text-emerald-700'
+                              : buildCacheStatus.nextStage === 'full'
+                              ? 'text-slate-700'
+                              : 'text-amber-700'
+                          }`}
+                        >
+                          <span className="text-slate-400">Next:</span>{' '}
+                          {formatNextHint(buildCacheStatus.nextStage)}
+                        </div>
+                        {buildCacheStatus.nextReason && (
+                          <div className="text-[10px] text-slate-500 line-clamp-2 font-sans">
+                            {buildCacheStatus.nextReason}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -315,7 +477,31 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
                     className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
                   >
                     <Hammer className="w-3.5 h-3.5 text-slate-600 shrink-0" />
-                    <span>Build SoC</span>
+                    <span className="truncate">Build SoC (Smart Cache)</span>
+                    {buildCacheStatus && (
+                      <span
+                        className={`ml-auto text-[10.5px] font-mono-tech shrink-0 ${
+                          buildCacheStatus.nextStage === 'cached'
+                            ? 'text-emerald-700'
+                            : buildCacheStatus.nextStage === 'full'
+                            ? 'text-slate-500'
+                            : 'text-amber-700'
+                        }`}
+                      >
+                        {formatNextHint(buildCacheStatus.nextStage)}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBuildMenuOpen(false);
+                      onBuildAction('build_soc', { forceRebuild: true });
+                    }}
+                    className="w-full text-left px-3 py-2 text-[12.5px] text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    <span>Force Clean Rebuild</span>
                   </button>
                   <button
                     type="button"
@@ -435,6 +621,20 @@ export const TopHeaderBar: React.FC<TopHeaderBarProps> = ({
         >
           {justSaved ? <Check className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
           <span>{justSaved ? 'Saved' : isSaving ? 'Saving...' : 'Save'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenVersions}
+          title={
+            workspaceMode === 'firmware'
+              ? 'Save or load Firmware versions'
+              : 'Save or load SoC Design versions'
+          }
+          className="flex items-center gap-1.5 px-2.5 py-1 h-[28px] rounded-[4px] border border-white/25 bg-white/10 hover:bg-white/20 text-white text-[12px] font-medium transition-colors whitespace-nowrap"
+        >
+          <History className="w-3.5 h-3.5" />
+          <span>Versions</span>
         </button>
 
         <button

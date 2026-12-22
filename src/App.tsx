@@ -17,6 +17,7 @@ import {
 } from './components/SchematicCanvas.tsx';
 import { SettingsModal } from './components/SettingsModal.tsx';
 import { TopHeaderBar } from './components/TopHeaderBar.tsx';
+import { VersionHistoryModal } from './components/VersionHistoryModal.tsx';
 import { lintFirmwareFile } from './lib/cAnalyzer.ts';
 import {
   TARGET_BOARDS,
@@ -26,8 +27,14 @@ import {
   formatBytesShort,
   parseSizeBytes,
 } from './lib/defaultProject.ts';
+import { allocatePinsForBlock, reconcileBlocksAndPins } from './lib/pinAllocation.ts';
 import { TANG_NANO_9K_LVCMOS18_PINS } from './lib/propertyOptions.ts';
+import {
+  DEFAULT_WISHBONE_BUS_CONFIG,
+  computeWishboneBusMetrics,
+} from './lib/wishboneBus.ts';
 import type {
+  BuildCacheStatus,
   BuildLogEntry,
   BuildResult,
   FirmwareDiagnostic,
@@ -38,10 +45,42 @@ import type {
   PinMapping,
   Project,
   ProjectCanvasPayload,
+  ProjectPresetId,
+  ProjectVersion,
   SchematicBlock,
   SchematicNet,
+  SerialPortInfo,
+  VersionScope,
+  WishboneBusConfig,
   WorkspaceMode,
 } from './types/soc.ts';
+
+const BUS_CONFIG_STORAGE_PREFIX = 'soc_studio_bus_cfg_v1_';
+
+function loadBusConfig(projectId: number): WishboneBusConfig {
+  try {
+    const raw = window.localStorage.getItem(`${BUS_CONFIG_STORAGE_PREFIX}${projectId}`);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<WishboneBusConfig>;
+      if (parsed && typeof parsed === 'object') {
+        return {
+          autoFit: typeof parsed.autoFit === 'boolean' ? parsed.autoFit : DEFAULT_WISHBONE_BUS_CONFIG.autoFit,
+          padding:
+            typeof parsed.padding === 'number' && Number.isFinite(parsed.padding)
+              ? Math.max(0, Math.min(240, Math.round(parsed.padding)))
+              : DEFAULT_WISHBONE_BUS_CONFIG.padding,
+          manualLength:
+            typeof parsed.manualLength === 'number' && Number.isFinite(parsed.manualLength)
+              ? Math.max(120, Math.round(parsed.manualLength))
+              : null,
+        };
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { ...DEFAULT_WISHBONE_BUS_CONFIG };
+}
 
 const INITIAL_PROJECT: Project = {
   id: 1,
@@ -82,6 +121,8 @@ export default function App() {
 
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('soc');
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>('blk_uart');
+  const [busSelected, setBusSelected] = useState(false);
+  const [busConfig, setBusConfig] = useState<WishboneBusConfig>(() => loadBusConfig(INITIAL_PROJECT.id));
   const [highlightedPinId, setHighlightedPinId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'design' | 'code'>('design');
   const [selectedBoardId, setSelectedBoardId] = useState<string>('tang_nano_9k');
@@ -98,7 +139,10 @@ export default function App() {
   const [fwMemory, setFwMemory] = useState<FirmwareMemoryUsage | null>(null);
   const [fwGccDiagnostics, setFwGccDiagnostics] = useState<FirmwareDiagnostic[]>([]);
   const [fwSerialPorts, setFwSerialPorts] = useState<string[]>([]);
-  const [fwSelectedPort, setFwSelectedPort] = useState<string>('COM10');
+  const [fwPortDetails, setFwPortDetails] = useState<SerialPortInfo[]>([]);
+  const [fwIsScanningPorts, setFwIsScanningPorts] = useState(false);
+  const [fwPortsChecked, setFwPortsChecked] = useState(false);
+  const [fwSelectedPort, setFwSelectedPort] = useState<string>('');
   const [fwSelectedBaud, setFwSelectedBaud] = useState<number>(115200);
   const [fwExplorerCollapsed, setFwExplorerCollapsed] = useState(false);
   const [fwCursor, setFwCursor] = useState<{ line: number; col: number }>({ line: 1, col: 1 });
@@ -114,9 +158,11 @@ export default function App() {
   const [isSaving, setIsSaving] = useState(false);
   const [justSaved, setJustSaved] = useState(false);
   const [isBuilding, setIsBuilding] = useState(false);
+  const [buildCacheStatus, setBuildCacheStatus] = useState<BuildCacheStatus | null>(null);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [versionsOpen, setVersionsOpen] = useState(false);
 
   const appendLog = useCallback(
     (stream: BuildLogEntry['stream'], message: string) => {
@@ -133,19 +179,69 @@ export default function App() {
     [],
   );
 
-  const loadFirmwarePorts = useCallback(async (projectId: number) => {
-    try {
-      const res = await fetch(`/api/projects/${projectId}/firmware/ports`);
-      if (!res.ok) return;
-      const data = (await res.json()) as { ports: string[] };
-      setFwSerialPorts(data.ports);
-      if (data.ports.length > 0) {
-        setFwSelectedPort((prev) => (data.ports.includes(prev) ? prev : data.ports[data.ports.length - 1]));
+  const syncDetectedPorts = useCallback(
+    (ports: string[], portDetails?: SerialPortInfo[]) => {
+      const normalizedDetails: SerialPortInfo[] =
+        Array.isArray(portDetails) && portDetails.length > 0
+          ? portDetails
+          : ports.map((port) => ({ port }));
+      setFwSerialPorts(ports);
+      setFwPortDetails(normalizedDetails);
+      setFwPortsChecked(true);
+      if (ports.length === 0) {
+        setFwSelectedPort('');
+        return;
       }
-    } catch {
-      // ignore port scan error
-    }
-  }, []);
+      setFwSelectedPort((prev) => {
+        const stillConnected = ports.find((p) =>
+          /^COM\d+$/i.test(p) ? p.toUpperCase() === prev.trim().toUpperCase() : p === prev.trim(),
+        );
+        if (stillConnected) return stillConnected;
+        const preferred = normalizedDetails.find((d) => d.isFpgaLikely)?.port;
+        return preferred ?? ports[0];
+      });
+    },
+    [],
+  );
+
+  const loadFirmwarePorts = useCallback(
+    async (projectId: number, logScan = false) => {
+      setFwIsScanningPorts(true);
+      try {
+        const res = await fetch(`/api/projects/${projectId}/firmware/ports`);
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          ports?: string[];
+          portDetails?: SerialPortInfo[];
+        };
+        const ports = Array.isArray(data.ports) ? data.ports : [];
+        const details: SerialPortInfo[] = Array.isArray(data.portDetails)
+          ? data.portDetails
+          : ports.map((port) => ({ port }));
+        syncDetectedPorts(ports, details);
+        if (logScan) {
+          if (ports.length === 0) {
+            appendLog(
+              'warn',
+              '[UART Scan] No connected serial ports detected. Plug in Tang Nano 9K USB cable and click Scan.',
+            );
+          } else {
+            const summary = details
+              .map((d) => (d.description ? `${d.port} (${d.description})` : d.port))
+              .join(', ');
+            appendLog('info', `[UART Scan] Detected ${ports.length} connected port(s): ${summary}`);
+          }
+        }
+      } catch {
+        if (logScan) {
+          appendLog('warn', '[UART Scan] Failed to scan connected serial ports.');
+        }
+      } finally {
+        setFwIsScanningPorts(false);
+      }
+    },
+    [appendLog, syncDetectedPorts],
+  );
 
   const loadFirmwareWorkspace = useCallback(async (projectId: number) => {
     try {
@@ -175,22 +271,37 @@ export default function App() {
     }
   }, []);
 
+  const loadBuildCacheStatus = useCallback(async (projectId: number) => {
+    try {
+      const res = await fetch(`/api/projects/${projectId}/build-cache`);
+      if (!res.ok) return;
+      const data = (await res.json()) as { cacheStatus?: BuildCacheStatus | null };
+      setBuildCacheStatus(data.cacheStatus ?? null);
+    } catch {
+      // ignore offline error
+    }
+  }, []);
+
   const loadProjectCanvas = useCallback(async (projectId: number) => {
     const res = await fetch(`/api/projects/${projectId}/canvas`);
     if (!res.ok) return;
     const data = (await res.json()) as ProjectCanvasPayload;
     setActiveProject(data.project);
-    setBlocks(data.blocks);
+    const reconciled = reconcileBlocksAndPins(data.blocks, data.pinMappings, data.project.id);
+    setBlocks(reconciled.blocks);
     setNets(data.nets);
-    setPinMappings(data.pinMappings);
-    const uartOrFirst = data.blocks.find((b) => b.blockType === 'uart') ?? data.blocks[0];
+    setPinMappings(reconciled.pinMappings);
+    const uartOrFirst = reconciled.blocks.find((b) => b.blockType === 'uart') ?? reconciled.blocks[0];
     setSelectedBlockId(uartOrFirst?.id ?? null);
+    setBusSelected(false);
+    setBusConfig(loadBusConfig(data.project.id));
     setHighlightedPinId(null);
+    void loadBuildCacheStatus(projectId);
     if (workspaceMode === 'firmware') {
       void loadFirmwareWorkspace(projectId);
       void loadFirmwarePorts(projectId);
     }
-  }, [workspaceMode, loadFirmwareWorkspace, loadFirmwarePorts]);
+  }, [workspaceMode, loadBuildCacheStatus, loadFirmwareWorkspace, loadFirmwarePorts]);
 
   // Load projects & initial backend state on mount
   useEffect(() => {
@@ -214,7 +325,7 @@ export default function App() {
   }, [loadProjectCanvas]);
 
   const handleSaveCanvas = useCallback(
-    async (silent = false) => {
+    async (silent = false): Promise<boolean> => {
       setIsSaving(true);
       try {
         const board = TARGET_BOARDS.find((b) => b.id === selectedBoardId);
@@ -228,19 +339,27 @@ export default function App() {
             targetBoard: board?.label ?? activeProject.targetBoard,
           }),
         });
-        if (res.ok) {
-          setJustSaved(true);
-          setTimeout(() => setJustSaved(false), 1600);
-          if (!silent) {
-            setStatusMessage('Schematic saved to SQLite workspace');
-            appendLog('success', `Saved schematic (${blocks.length} blocks, ${pinMappings.length} pins) to SQLite.`);
-          }
+        if (!res.ok) {
+          const err = (await res.json().catch(() => null)) as { error?: string } | null;
+          appendLog('stderr', `[Save] Failed to save schematic: ${err?.error ?? `HTTP ${res.status}`}`);
+          return false;
         }
+        setJustSaved(true);
+        setTimeout(() => setJustSaved(false), 1600);
+        void loadBuildCacheStatus(activeProject.id);
+        if (!silent) {
+          setStatusMessage('Schematic saved to SQLite workspace');
+          appendLog('success', `Saved schematic (${blocks.length} blocks, ${pinMappings.length} pins) to SQLite.`);
+        }
+        return true;
+      } catch (err) {
+        appendLog('stderr', `[Save] Schematic save error: ${(err as Error).message}`);
+        return false;
       } finally {
         setIsSaving(false);
       }
     },
-    [activeProject, blocks, nets, pinMappings, selectedBoardId, appendLog],
+    [activeProject, blocks, nets, pinMappings, selectedBoardId, appendLog, loadBuildCacheStatus],
   );
 
   const handleGenerateCode = useCallback(async () => {
@@ -305,9 +424,9 @@ export default function App() {
     });
   };
 
-  const handleSaveFirmwareFiles = useCallback(async (silent = false) => {
+  const handleSaveFirmwareFiles = useCallback(async (silent = false): Promise<boolean> => {
     const toSave = fwFiles.filter((f) => !f.readonly && (fwDirtyPaths.size === 0 || fwDirtyPaths.has(f.path)));
-    if (toSave.length === 0) return;
+    if (toSave.length === 0) return true;
     setIsSaving(true);
     try {
       const res = await fetch(`/api/projects/${activeProject.id}/firmware/files`, {
@@ -317,15 +436,22 @@ export default function App() {
           files: toSave.map((f) => ({ path: f.path, content: f.content })),
         }),
       });
-      if (res.ok) {
-        setFwDirtyPaths(new Set());
-        setJustSaved(true);
-        setTimeout(() => setJustSaved(false), 1600);
-        if (!silent) {
-          setStatusMessage(`Saved ${toSave.length} firmware file(s)`);
-          appendLog('success', `[SDK] Saved ${toSave.map((f) => f.path).join(', ')} to SQLite & disk.`);
-        }
+      if (!res.ok) {
+        const err = (await res.json().catch(() => null)) as { error?: string } | null;
+        appendLog('stderr', `[SDK] Failed to save firmware files: ${err?.error ?? `HTTP ${res.status}`}`);
+        return false;
       }
+      setFwDirtyPaths(new Set());
+      setJustSaved(true);
+      setTimeout(() => setJustSaved(false), 1600);
+      if (!silent) {
+        setStatusMessage(`Saved ${toSave.length} firmware file(s)`);
+        appendLog('success', `[SDK] Saved ${toSave.map((f) => f.path).join(', ')} to SQLite & disk.`);
+      }
+      return true;
+    } catch (err) {
+      appendLog('stderr', `[SDK] Firmware save error: ${(err as Error).message}`);
+      return false;
     } finally {
       setIsSaving(false);
     }
@@ -465,11 +591,22 @@ export default function App() {
   };
 
   const handleUploadFirmware = async () => {
-    const port = fwSelectedPort.trim();
-    if (!port) {
-      appendLog('warn', '[SDK] Specify a serial port (e.g. COM10 or /dev/ttyUSB0).');
+    const requestedPort = fwSelectedPort.trim();
+    const matchedPort = fwSerialPorts.find((p) =>
+      /^COM\d+$/i.test(p)
+        ? p.toUpperCase() === requestedPort.toUpperCase()
+        : p === requestedPort,
+    );
+    if (!requestedPort || !matchedPort) {
+      appendLog(
+        'warn',
+        '[SDK] No connected serial port selected. Scanning connected ports now...',
+      );
+      setBottomTab('terminal');
+      await loadFirmwarePorts(activeProject.id, true);
       return;
     }
+    const port = matchedPort;
     setFwIsUploading(true);
     setBottomTab('terminal');
     setStatusMessage(`Uploading firmware via ${port} @ ${fwSelectedBaud}...`);
@@ -480,7 +617,14 @@ export default function App() {
         body: JSON.stringify({ port, baud: fwSelectedBaud }),
       });
       if (!res.ok) {
-        const err = (await res.json().catch(() => null)) as { error?: string } | null;
+        const err = (await res.json().catch(() => null)) as {
+          error?: string;
+          ports?: string[];
+          portDetails?: SerialPortInfo[];
+        } | null;
+        if (err && Array.isArray(err.ports)) {
+          syncDetectedPorts(err.ports, err.portDetails);
+        }
         appendLog('stderr', err?.error ?? `Upload failed (HTTP ${res.status})`);
         setStatusMessage('UART upload failed — see Terminal');
         return;
@@ -583,7 +727,9 @@ export default function App() {
 
   const handleBuildAction = async (
     mode: 'build_soc' | 'flash_jtag' | 'generate_script',
+    options?: { forceRebuild?: boolean },
   ) => {
+    const forceRebuild = Boolean(options?.forceRebuild);
     setIsBuilding(true);
     setBottomTab('terminal');
     setStatusMessage(
@@ -591,7 +737,9 @@ export default function App() {
         ? 'Flashing bitstream via openFPGALoader...'
         : mode === 'generate_script'
         ? 'Generating LiteX Python & constraint scripts...'
-        : 'Starting LiteX SoC build...',
+        : forceRebuild
+        ? 'Starting clean full LiteX SoC rebuild...'
+        : 'Checking build cache & starting SoC build...',
     );
 
     const MAX_UI_LOGS = 1500;
@@ -611,7 +759,7 @@ export default function App() {
           'Content-Type': 'application/json',
           Accept: 'application/x-ndjson',
         },
-        body: JSON.stringify({ mode, stream: true }),
+        body: JSON.stringify({ mode, stream: true, forceRebuild }),
       });
 
       const contentType = res.headers.get('content-type') ?? '';
@@ -620,6 +768,7 @@ export default function App() {
         const decoder = new TextDecoder();
         let buffer = '';
         let finalStatus: 'succeeded' | 'failed' = 'failed';
+        let finalCacheStage: string | undefined;
 
         while (true) {
           const { value, done } = await reader.read();
@@ -639,6 +788,7 @@ export default function App() {
                 label?: string;
                 generatedFiles?: GeneratedFile[];
                 status?: 'succeeded' | 'failed';
+                cacheStage?: string;
               };
               if (evt.type === 'log' && evt.entry) {
                 batchLogs.push(evt.entry);
@@ -649,6 +799,7 @@ export default function App() {
               } else if (evt.type === 'done') {
                 if (evt.generatedFiles) setGeneratedFiles(evt.generatedFiles);
                 finalStatus = evt.status ?? 'failed';
+                if (evt.cacheStage) finalCacheStage = evt.cacheStage;
               }
             } catch {
               // ignore malformed partial line
@@ -665,11 +816,13 @@ export default function App() {
               entry?: BuildLogEntry;
               generatedFiles?: GeneratedFile[];
               status?: 'succeeded' | 'failed';
+              cacheStage?: string;
             };
             if (evt.type === 'log' && evt.entry) appendEntries([evt.entry]);
             if (evt.type === 'done') {
               if (evt.generatedFiles) setGeneratedFiles(evt.generatedFiles);
               finalStatus = evt.status ?? finalStatus;
+              if (evt.cacheStage) finalCacheStage = evt.cacheStage;
             }
           } catch {
             // ignore trailing fragment
@@ -677,7 +830,15 @@ export default function App() {
         }
 
         if (finalStatus === 'succeeded') {
-          setStatusMessage('Build succeeded — Ready');
+          if (finalCacheStage === 'cached') {
+            setStatusMessage('SoC up to date — reused cached bitstream');
+          } else if (finalCacheStage === 'pack') {
+            setStatusMessage('Bitstream repacked from cache — Ready');
+          } else if (finalCacheStage === 'pnr_pack') {
+            setStatusMessage('Incremental PnR + pack succeeded — Ready');
+          } else {
+            setStatusMessage('Build succeeded — Ready');
+          }
         } else {
           setStatusMessage('Toolchain missing or build failed — see Terminal');
         }
@@ -699,6 +860,7 @@ export default function App() {
       setStatusMessage('Build stream interrupted — see Terminal');
     } finally {
       setIsBuilding(false);
+      void loadBuildCacheStatus(activeProject.id);
     }
   };
 
@@ -768,8 +930,11 @@ export default function App() {
       'Instance Name': instName,
     };
     // Auto-increment CSR base address if peripheral/CSR
-    if (typeof newProps['Base Address'] === 'string' && newProps['Base Address'].startsWith('0xF000')) {
-      const nextOffset = 0xF0001000 + blocks.length * 0x800;
+    if (
+      typeof newProps['Base Address'] === 'string' &&
+      /^0x(8200|F000)/i.test(newProps['Base Address'])
+    ) {
+      const nextOffset = 0x82000800 + blocks.length * 0x800;
       newProps['Base Address'] = `0x${nextOffset.toString(16).toUpperCase()}`;
     }
 
@@ -794,6 +959,16 @@ export default function App() {
 
     setBlocks((prev) => [...prev, newBlock]);
     setSelectedBlockId(newId);
+    setBusSelected(false);
+
+    // Auto-allocate non-conflicting physical Tang Nano 9K pins for all I/O-capable blocks
+    const autoPins = allocatePinsForBlock(newBlock, pinMappings, activeProject.id);
+    if (autoPins.length > 0) {
+      setPinMappings((prev) => {
+        const reconciled = allocatePinsForBlock(newBlock, prev, activeProject.id);
+        return reconciled.length > 0 ? [...prev, ...reconciled] : prev;
+      });
+    }
 
     // Auto-wire Wishbone slave/master to the central crossbar if present
     const wbPort = newBlock.ports.find(
@@ -813,7 +988,11 @@ export default function App() {
       setNets((prev) => [...prev, newNet]);
     }
 
-    appendLog('info', `Added ${item.label} (${instName}) to schematic.`);
+    const pinNote =
+      autoPins.length > 0
+        ? ` (${autoPins.length} pins mapped: ${autoPins.map((p) => p.packagePin).join(', ')})`
+        : '';
+    appendLog('info', `Added ${item.label} (${instName}) to schematic${pinNote}.`);
   };
 
   const handleMoveBlock = (blockId: string, x: number, y: number) => {
@@ -949,7 +1128,29 @@ export default function App() {
         return [...otherPins, ...nextForBlock];
       });
     } else if (
-      (targetBlock.blockType === 'uart' || targetBlock.blockType === 'timer') &&
+      (targetBlock.blockType === 'gpio_bidir' || targetBlock.blockType === 'pmod_8') &&
+      key === 'Width (Bits)'
+    ) {
+      const width = Math.max(1, Math.min(8, Math.round(Number(value) || 1)));
+      nextProps['Width (Bits)'] = width;
+      const portId = targetBlock.blockType === 'pmod_8' ? 'pmod' : 'io';
+      nextPorts = targetBlock.ports.map((pt) =>
+        pt.id === portId
+          ? { ...pt, name: width === 1 ? portId : `${portId}[${width - 1}:0]` }
+          : pt,
+      );
+      setPinMappings((prev) => {
+        const otherPins = prev.filter((p) => p.blockId !== blockId);
+        const updatedBlk: SchematicBlock = { ...targetBlock, properties: nextProps, ports: nextPorts };
+        const existingForBlock = prev.filter((p) => p.blockId === blockId);
+        const allocated = allocatePinsForBlock(updatedBlk, otherPins, activeProject.id);
+        const merged = allocated.map((pin, idx) => existingForBlock[idx] ? { ...existingForBlock[idx], signalName: pin.signalName } : pin);
+        return [...otherPins, ...merged];
+      });
+    } else if (
+      (targetBlock.blockType === 'uart' ||
+        targetBlock.blockType === 'timer' ||
+        targetBlock.blockType === 'csr_event') &&
       key === 'Interrupt Line'
     ) {
       const irqNum = String(value).replace(/[^0-9]/g, '') || '0';
@@ -1015,6 +1216,12 @@ export default function App() {
         if (pt.id === 'status') return { ...pt, name: `status_in[${regWidth - 1}:0]` };
         return pt;
       });
+    } else if (
+      targetBlock.blockType === 'serv' ||
+      targetBlock.blockType === 'femtorv'
+    ) {
+      const variant = String(nextProps['CPU Variant'] ?? (targetBlock.blockType === 'femtorv' ? 'quark' : 'standard'));
+      nextSubtitle = `cpu_type="${targetBlock.blockType}" (${variant})`;
     } else if (
       (targetBlock.blockType === 'tang_nano_pin' ||
         targetBlock.blockType === 'led' ||
@@ -1107,10 +1314,38 @@ export default function App() {
 
   const handleSelectPin = (pin: PinMapping) => {
     setHighlightedPinId(pin.id);
+    setBusSelected(false);
     setSelectedBlockId(pin.blockId);
   };
 
-  const handleCreateProject = async (name: string, preset: 'picorv32' | 'vexriscv') => {
+  const handleSelectBlock = (blockId: string | null) => {
+    setSelectedBlockId(blockId);
+    setBusSelected(false);
+    if (blockId) setHighlightedPinId(null);
+  };
+
+  const handleSelectBus = () => {
+    setSelectedBlockId(null);
+    setHighlightedPinId(null);
+    setBusSelected(true);
+  };
+
+  const handleUpdateBusConfig = (patch: Partial<WishboneBusConfig>) => {
+    setBusConfig((prev) => {
+      const next: WishboneBusConfig = { ...prev, ...patch };
+      try {
+        window.localStorage.setItem(
+          `${BUS_CONFIG_STORAGE_PREFIX}${activeProject.id}`,
+          JSON.stringify(next),
+        );
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const handleCreateProject = async (name: string, preset: ProjectPresetId) => {
     const res = await fetch('/api/projects', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1129,6 +1364,175 @@ export default function App() {
     setProjects((prev) => [...prev, data.project]);
     await loadProjectCanvas(data.project.id);
     appendLog('success', `Created new project '${data.project.slug}' (${preset}).`);
+  };
+
+  const handleResetProject = async (preset: ProjectPresetId) => {
+    setStatusMessage(`Resetting ${activeProject.slug} to ${preset} preset...`);
+    try {
+      const res = await fetch(`/api/projects/${activeProject.id}/reset`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ preset }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => null)) as { error?: string } | null;
+        appendLog('stderr', err?.error ?? `Reset failed (HTTP ${res.status})`);
+        setStatusMessage('Reset failed — see Terminal');
+        return;
+      }
+      const data = (await res.json()) as ProjectCanvasPayload & {
+        preset: ProjectPresetId;
+        generatedFiles: GeneratedFile[];
+      };
+      setActiveProject(data.project);
+      setProjects((prev) => prev.map((p) => (p.id === data.project.id ? data.project : p)));
+      setBlocks(data.blocks);
+      setNets(data.nets);
+      setPinMappings(data.pinMappings);
+      setGeneratedFiles(data.generatedFiles);
+      const uartOrFirst = data.blocks.find((b) => b.blockType === 'uart') ?? data.blocks[0];
+      setSelectedBlockId(uartOrFirst?.id ?? null);
+      setBusSelected(false);
+      handleUpdateBusConfig({ ...DEFAULT_WISHBONE_BUS_CONFIG });
+      setHighlightedPinId(null);
+      if (workspaceMode === 'firmware') {
+        await loadFirmwareWorkspace(data.project.id);
+      } else {
+        setFwFiles([]);
+        setFwBinExists(false);
+        setFwDirtyPaths(new Set());
+      }
+      void loadBuildCacheStatus(data.project.id);
+      appendLog(
+        'success',
+        `Reset '${data.project.slug}' to ${data.preset} preset (SRAM 0x01000000, CSR 0x82000000, UART FIFO 128). Saved version snapshots were preserved.`,
+      );
+      setStatusMessage(`Reset to ${data.preset} preset — Ready`);
+    } catch (err) {
+      appendLog('stderr', `Reset error: ${(err as Error).message}`);
+      setStatusMessage('Reset failed — see Terminal');
+    }
+  };
+
+  const handleSaveVersion = async (
+    scope: VersionScope,
+    label: string,
+    note: string,
+  ): Promise<ProjectVersion> => {
+    // Flush current edits for the chosen scope first and abort if saving fails (never snapshot stale state)
+    if (scope === 'soc') {
+      const flushed = await handleSaveCanvas(true);
+      if (!flushed) {
+        throw new Error('Could not flush latest schematic changes before saving version. Check Terminal logs.');
+      }
+    } else if (fwFiles.length > 0 && fwDirtyPaths.size > 0) {
+      const flushed = await handleSaveFirmwareFiles(true);
+      if (!flushed) {
+        throw new Error('Could not flush unsaved firmware edits before saving version. Check Terminal logs.');
+      }
+    }
+    const res = await fetch(`/api/projects/${activeProject.id}/versions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope, label, note }),
+    });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(err?.error ?? `Failed to save version (HTTP ${res.status})`);
+    }
+    const data = (await res.json()) as { version: ProjectVersion };
+    appendLog(
+      'success',
+      `[Version] Saved ${data.version.versionTag} "${data.version.label}" → .workspace/${activeProject.slug}/versions/${scope}/${data.version.fileName}`,
+    );
+    setStatusMessage(`Saved ${data.version.versionTag} (${scope === 'soc' ? 'SoC' : 'Firmware'})`);
+    return data.version;
+  };
+
+  const handleRestoreVersion = async (version: ProjectVersion): Promise<void> => {
+    const res = await fetch(
+      `/api/projects/${activeProject.id}/versions/${version.id}/restore`,
+      { method: 'POST' },
+    );
+    if (!res.ok) {
+      const err = (await res.json().catch(() => null)) as { error?: string } | null;
+      const msg = err?.error ?? `Failed to load version (HTTP ${res.status})`;
+      appendLog('stderr', `[Version] Restore ${version.versionTag} failed: ${msg}`);
+      throw new Error(msg);
+    }
+    if (version.scope === 'soc') {
+      const data = (await res.json()) as {
+        canvas: ProjectCanvasPayload;
+        generatedFiles?: GeneratedFile[];
+        cacheStatus?: BuildCacheStatus | null;
+      };
+      setActiveProject(data.canvas.project);
+      setProjects((prev) =>
+        prev.map((p) => (p.id === data.canvas.project.id ? data.canvas.project : p)),
+      );
+      const reconciled = reconcileBlocksAndPins(
+        data.canvas.blocks,
+        data.canvas.pinMappings,
+        data.canvas.project.id,
+      );
+      setBlocks(reconciled.blocks);
+      setNets(data.canvas.nets);
+      setPinMappings(reconciled.pinMappings);
+      const uartOrFirst =
+        reconciled.blocks.find((b) => b.blockType === 'uart') ?? reconciled.blocks[0];
+      setSelectedBlockId(uartOrFirst?.id ?? null);
+      setBusSelected(false);
+      setHighlightedPinId(null);
+      if (data.generatedFiles) setGeneratedFiles(data.generatedFiles);
+      if (data.cacheStatus !== undefined) {
+        setBuildCacheStatus(data.cacheStatus);
+      } else {
+        void loadBuildCacheStatus(data.canvas.project.id);
+      }
+      appendLog(
+        'success',
+        `[Version] Loaded SoC Design ${version.versionTag} "${version.label}" (${reconciled.blocks.length} blocks). Firmware unchanged.`,
+      );
+      setStatusMessage(`Loaded SoC ${version.versionTag}`);
+    } else {
+      const data = (await res.json()) as {
+        files: FirmwareFile[];
+        binExists?: boolean;
+      };
+      const validPathSet = new Set(data.files.map((f) => f.path));
+      setFwFiles(data.files);
+      setFwDirtyPaths(new Set());
+      setFwGccDiagnostics([]);
+      setFwBinExists(Boolean(data.binExists));
+      const nextActive =
+        data.files.find((f) => f.path === fwActivePath) ??
+        data.files.find((f) => f.path === 'src/main.c') ??
+        data.files[0];
+      setFwActivePath(nextActive?.path ?? '');
+      setFwOpenPaths((prev) => {
+        const surviving = prev.filter((p) => validPathSet.has(p));
+        if (nextActive && !surviving.includes(nextActive.path)) {
+          return [nextActive.path, ...surviving];
+        }
+        return surviving;
+      });
+      appendLog(
+        'success',
+        `[Version] Loaded Firmware ${version.versionTag} "${version.label}" (${data.files.length} files). SoC Design unchanged — rebuild firmware before flashing.`,
+      );
+      setStatusMessage(`Loaded Firmware ${version.versionTag}`);
+    }
+  };
+
+  const handleDeleteVersion = async (version: ProjectVersion): Promise<void> => {
+    const res = await fetch(`/api/projects/${activeProject.id}/versions/${version.id}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(err?.error ?? `Failed to delete version (HTTP ${res.status})`);
+    }
+    appendLog('info', `[Version] Deleted ${version.versionTag} "${version.label}".`);
   };
 
   const handleTerminalCommand = (cmd: string) => {
@@ -1154,18 +1558,46 @@ export default function App() {
   };
 
   const selectedBlock = blocks.find((b) => b.id === selectedBlockId) ?? null;
+  const busMetrics = useMemo(
+    () => computeWishboneBusMetrics(blocks, nets, busConfig),
+    [blocks, nets, busConfig],
+  );
   const currentBoard =
     TARGET_BOARDS.find((b) => b.id === selectedBoardId) ?? TARGET_BOARDS[0];
 
-  const cpuBlock = blocks.find((b) => b.blockType === 'picorv32' || b.blockType === 'vexriscv');
+  const cpuBlock = blocks.find(
+    (b) =>
+      b.blockType === 'picorv32' ||
+      b.blockType === 'vexriscv' ||
+      b.blockType === 'serv' ||
+      b.blockType === 'femtorv',
+  );
   const crgBlock = blocks.find((b) => b.blockType === 'crg_pll');
   const sramBlock = blocks.find((b) => b.blockType === 'integrated_sram');
   const memMapBlock = blocks.find((b) => b.blockType === 'memory_map');
-  const fwCpuLabel = cpuBlock?.blockType === 'vexriscv' ? 'VexRiscv (RV32I)' : 'PicoRV32 (RV32I)';
+  const fwCpuLabel =
+    cpuBlock?.blockType === 'vexriscv'
+      ? 'VexRiscv (RV32I)'
+      : cpuBlock?.blockType === 'serv'
+      ? 'SERV (RV32I)'
+      : cpuBlock?.blockType === 'femtorv'
+      ? 'FemtoRV (RV32I)'
+      : 'PicoRV32 (RV32I)';
   const fwSysClkMHz = Math.max(1, Number(crgBlock?.properties['Sys Clock (MHz)'] ?? 27) || 27);
   const fwSramBytes = sramBlock
     ? parseSizeBytes(sramBlock.properties['Size (Bytes)'], 16384)
     : parseSizeBytes(memMapBlock?.properties['SRAM Size'], 16384);
+  const fwSramBaseHex = useMemo(() => {
+    const memFile = fwFiles.find((f) => f.path === 'include/generated/mem.h');
+    const mMem = memFile ? /#define\s+SRAM_BASE\s+(0x[0-9a-fA-F]+)/.exec(memFile.content) : null;
+    if (mMem) return `0x${parseInt(mMem[1], 16).toString(16).toUpperCase().padStart(8, '0')}`;
+    const ldFile = fwFiles.find((f) => f.path === 'linker.ld');
+    const mLd = ldFile ? /sram\s*:\s*ORIGIN\s*=\s*(0x[0-9a-fA-F]+)/i.exec(ldFile.content) : null;
+    if (mLd) return `0x${parseInt(mLd[1], 16).toString(16).toUpperCase().padStart(8, '0')}`;
+    const blockBase = String(sramBlock?.properties['Base Address'] ?? '').trim();
+    if (/^0x[0-9a-fA-F]+$/.test(blockBase)) return blockBase;
+    return '0x01000000';
+  }, [fwFiles, sramBlock]);
 
   const activeFwFile = fwFiles.find((f) => f.path === fwActivePath);
 
@@ -1196,13 +1628,14 @@ export default function App() {
           onToggleWorkspaceMode={handleToggleWorkspaceMode}
           onSelectProject={(id) => void loadProjectCanvas(id)}
           onOpenNewProject={() => setNewProjectOpen(true)}
+          onResetProject={(preset) => void handleResetProject(preset)}
           onSelectBoard={(id) => {
             setSelectedBoardId(id);
             const found = TARGET_BOARDS.find((b) => b.id === id);
             if (found) appendLog('info', `Target platform switched to ${found.label}`);
           }}
           onTabChange={handleTabChange}
-          onBuildAction={(mode) => void handleBuildAction(mode)}
+          onBuildAction={(mode, options) => void handleBuildAction(mode, options)}
           onFirmwareAction={handleFirmwareAction}
           onDownloadBitstream={() => void handleDownloadArtifact('bitstream')}
           onDownloadBundle={() => void handleDownloadArtifact('bundle')}
@@ -1211,7 +1644,9 @@ export default function App() {
               ? void handleSaveFirmwareFiles(false)
               : void handleSaveCanvas(false)
           }
+          onOpenVersions={() => setVersionsOpen(true)}
           onOpenSettings={() => setSettingsOpen(true)}
+          buildCacheStatus={buildCacheStatus}
         />
 
         {/* Middle Workbench: switches cleanly between SoC Design and Firmware SDK */}
@@ -1231,10 +1666,13 @@ export default function App() {
                     nets={nets}
                     pinMappings={pinMappings}
                     selectedBlockId={selectedBlockId}
+                    busSelected={busSelected}
+                    busMetrics={busMetrics}
                     highlightedPinId={highlightedPinId}
                     toolMode={toolMode}
                     onToolModeChange={setToolMode}
-                    onSelectBlock={setSelectedBlockId}
+                    onSelectBlock={handleSelectBlock}
+                    onSelectBus={handleSelectBus}
                     onMoveBlock={handleMoveBlock}
                     onDeleteBlock={handleDeleteBlock}
                     onDropLibraryBlock={(item, x, y) => handleAddBlock(item, x, y)}
@@ -1266,15 +1704,20 @@ export default function App() {
                   isBuilding={isBuilding}
                   onClearLogs={() => setLogs([])}
                   onRunTerminalCommand={handleTerminalCommand}
+                  buildCacheStatus={buildCacheStatus}
                 />
               </main>
 
               <RightBoardAndPropsSidebar
                 selectedBlock={selectedBlock}
+                busSelected={busSelected}
+                busConfig={busConfig}
+                busMetrics={busMetrics}
                 pinMappings={pinMappings}
                 highlightedPinId={highlightedPinId}
                 onSelectPin={handleSelectPin}
                 onUpdateBlockProperty={handleUpdateBlockProperty}
+                onUpdateBusConfig={handleUpdateBusConfig}
                 onUpdatePinPackage={handleUpdatePinPackage}
               />
             </>
@@ -1318,6 +1761,7 @@ export default function App() {
                   pinMappings={pinMappings}
                   firmwareDiagnostics={firmwareDiagnostics}
                   firmwareMemory={fwMemory}
+                  sramBaseHex={fwSramBaseHex}
                   cursorInfo={fwCursor}
                   statusMessage={statusMessage}
                   targetShortLabel={currentBoard.shortLabel}
@@ -1325,6 +1769,7 @@ export default function App() {
                   onClearLogs={() => setLogs([])}
                   onRunTerminalCommand={handleTerminalCommand}
                   onJumpToDiagnostic={handleJumpToFirmwareLine}
+                  buildCacheStatus={buildCacheStatus}
                 />
               </main>
 
@@ -1333,15 +1778,19 @@ export default function App() {
                 cpuLabel={fwCpuLabel}
                 sysClkMHz={fwSysClkMHz}
                 sramSizeBytes={fwSramBytes}
+                sramBaseHex={fwSramBaseHex}
                 memoryUsage={fwMemory}
                 serialPorts={fwSerialPorts}
+                portDetails={fwPortDetails}
+                isScanningPorts={fwIsScanningPorts}
+                portsChecked={fwPortsChecked}
                 selectedPort={fwSelectedPort}
                 selectedBaud={fwSelectedBaud}
                 binExists={fwBinExists}
                 isUploading={fwIsUploading}
                 onSelectPort={setFwSelectedPort}
                 onSelectBaud={setFwSelectedBaud}
-                onRefreshPorts={() => void loadFirmwarePorts(activeProject.id)}
+                onRefreshPorts={() => void loadFirmwarePorts(activeProject.id, true)}
                 onUploadFirmware={() => void handleUploadFirmware()}
                 onJumpToLine={handleJumpToFirmwareLine}
               />
@@ -1354,6 +1803,16 @@ export default function App() {
           open={newProjectOpen}
           onClose={() => setNewProjectOpen(false)}
           onCreate={handleCreateProject}
+        />
+        <VersionHistoryModal
+          open={versionsOpen}
+          projectId={activeProject.id}
+          projectSlug={activeProject.slug}
+          initialScope={workspaceMode === 'firmware' ? 'firmware' : 'soc'}
+          onClose={() => setVersionsOpen(false)}
+          onSaveVersion={handleSaveVersion}
+          onRestoreVersion={handleRestoreVersion}
+          onDeleteVersion={handleDeleteVersion}
         />
       </div>
     </FluentProvider>
