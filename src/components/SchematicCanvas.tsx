@@ -45,6 +45,7 @@ interface SchematicCanvasProps {
   onToolModeChange: (mode: CanvasToolMode) => void;
   onSelectBlock: (blockId: string | null) => void;
   onSelectBus: () => void;
+  onSelectNet?: (net: SchematicNet) => void;
   onMoveBlock: (blockId: string, x: number, y: number) => void;
   onDeleteBlock: (blockId: string) => void;
   onDropLibraryBlock: (item: LibraryCatalogItem, x: number, y: number) => void;
@@ -162,6 +163,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
   onToolModeChange,
   onSelectBlock,
   onSelectBus,
+  onSelectNet,
   onMoveBlock,
   onDeleteBlock,
   onDropLibraryBlock,
@@ -651,6 +653,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     setWireSource(null);
     setWireHoverPos(null);
     onSelectBlock(null);
+    onSelectNet?.(net);
     setSelectedNetId(net.id);
     onToolModeChange('probe');
     const fromBlk = blocks.find((b) => b.id === net.fromBlockId);

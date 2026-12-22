@@ -2,17 +2,17 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowRightLeft,
   Bell,
-  ChevronDown,
-  ChevronRight,
   Cpu,
   Lightbulb,
   MapPin,
   Repeat,
+  SlidersHorizontal,
   Zap,
 } from 'lucide-react';
 import type {
   PinMapping,
   SchematicBlock,
+  SchematicNet,
   WishboneBusConfig,
   WishboneBusMetrics,
 } from '../types/soc.ts';
@@ -22,8 +22,14 @@ import {
 } from '../lib/propertyOptions.ts';
 import { MAX_BUS_PADDING } from '../lib/wishboneBus.ts';
 
+export type RightSidebarTab = 'board' | 'properties';
+
 interface RightBoardAndPropsSidebarProps {
+  activeTab: RightSidebarTab;
+  onTabChange: (tab: RightSidebarTab) => void;
   selectedBlock: SchematicBlock | null;
+  selectedNet?: SchematicNet | null;
+  blocks?: SchematicBlock[];
   busSelected: boolean;
   busConfig: WishboneBusConfig;
   busMetrics: WishboneBusMetrics;
@@ -128,7 +134,11 @@ function renderPinRowIcon(pin: PinMapping): React.ReactNode {
 }
 
 export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps> = ({
+  activeTab,
+  onTabChange,
   selectedBlock,
+  selectedNet = null,
+  blocks = [],
   busSelected,
   busConfig,
   busMetrics,
@@ -139,7 +149,6 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
   onUpdateBusConfig,
   onUpdatePinPackage,
 }) => {
-  const [propsOpen, setPropsOpen] = useState(true);
   const [editingPinId, setEditingPinId] = useState<string | null>(null);
   const [imgError, setImgError] = useState(false);
   const [busLengthDraft, setBusLengthDraft] = useState<string>(String(busMetrics.currentLength));
@@ -166,19 +175,51 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
   const leftPins = orderedPins.filter((p) => p.side === 'left');
   const rightPins = orderedPins.filter((p) => p.side === 'right');
 
-  return (
-    <aside className="w-[276px] bg-white border-l border-[#E2E4E8] flex flex-col shrink-0 select-none overflow-hidden">
-      {/* Top Section: Board View */}
-      <div className="flex flex-col border-b border-[#E2E4E8] overflow-hidden shrink-0">
-        <div className="h-[36px] px-3 flex items-center justify-between border-b border-[#ECEEF2] shrink-0">
-          <span className="text-[12.5px] font-semibold text-slate-800">Board View</span>
-          <span className="px-1.5 py-0.5 text-[10.5px] font-medium bg-[#FEF2F2] text-[#C43E3E] border border-[#F5C2C2] rounded-[3px] tabular-nums">
-            {orderedPins.length} active pins
-          </span>
-        </div>
+  const selectedFromBlock = selectedNet
+    ? blocks.find((b) => b.id === selectedNet.fromBlockId)
+    : undefined;
+  const selectedToBlock = selectedNet
+    ? blocks.find((b) => b.id === selectedNet.toBlockId)
+    : undefined;
 
-        {/* Real Top-Down Sipeed Tang Nano 9K Hardware Photo (intrinsic ratio locked) + Aligned Callouts */}
-        <div className="px-1 py-1.5 bg-white flex justify-center relative">
+  return (
+    <aside className="w-[280px] bg-white border-l border-[#E2E4E8] flex flex-col shrink-0 select-none overflow-hidden">
+      {/* Top Tab Bar: Board View (default) | Properties */}
+      <div className="h-[36px] px-2 border-b border-[#ECEEF2] bg-[#FAFAFC] grid grid-cols-2 shrink-0">
+        <button
+          type="button"
+          onClick={() => onTabChange('board')}
+          className={`h-full flex items-center justify-center gap-1.5 text-[12px] border-b-2 transition-colors whitespace-nowrap ${
+            activeTab === 'board'
+              ? 'border-[#CE3B34] text-slate-900 font-semibold'
+              : 'border-transparent text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          <Cpu className="w-3.5 h-3.5 shrink-0" />
+          <span>Board View</span>
+          <span className="text-[10.5px] font-mono-tech text-slate-400 tabular-nums">
+            ({orderedPins.length})
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onTabChange('properties')}
+          className={`h-full flex items-center justify-center gap-1.5 text-[12px] border-b-2 transition-colors whitespace-nowrap ${
+            activeTab === 'properties'
+              ? 'border-[#CE3B34] text-slate-900 font-semibold'
+              : 'border-transparent text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+          <span>Properties</span>
+        </button>
+      </div>
+
+      {/* Tab 1: Full-Height Board View */}
+      {activeTab === 'board' && (
+        <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
+          {/* Real Top-Down Sipeed Tang Nano 9K Hardware Photo (intrinsic ratio locked) + Aligned Callouts */}
+          <div className="px-1 py-2 bg-white flex justify-center relative shrink-0">
           <div className="relative w-[268px] h-[196px] flex items-center justify-center">
             {!imgError ? (
               <img
@@ -299,19 +340,25 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
           </div>
         </div>
 
-        {/* Active Pin Rows (all 6 default pins fit cleanly; scrolls when >6 pins) */}
-        <div className={`divide-y divide-[#F1F3F5] border-t border-[#ECEEF2] ${orderedPins.length > 6 ? 'max-h-[180px] overflow-y-auto' : ''}`}>
-          {orderedPins.map((pin) => {
-            const isHighlighted = highlightedPinId === pin.id;
-            const isEditing = editingPinId === pin.id;
-            return (
-              <div
-                key={pin.id}
-                onClick={() => onSelectPin(pin)}
-                className={`px-3 py-[3.5px] flex items-center justify-between text-[11px] cursor-pointer transition-colors ${
-                  isHighlighted ? 'bg-[#FEF2F2]' : 'hover:bg-slate-50'
-                }`}
-              >
+          {/* Active Pin Rows — full remaining sidebar height with clean scrolling */}
+          <div className="px-3 py-1.5 bg-[#FAFAFC] border-t border-b border-[#ECEEF2] flex items-center justify-between text-[11px] shrink-0">
+            <span className="font-semibold text-slate-700">Active Pinout</span>
+            <span className="font-mono-tech text-[10.5px] text-slate-500">
+              {orderedPins.length} pins · click [Pxx] to edit
+            </span>
+          </div>
+          <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[#F1F3F5]">
+            {orderedPins.map((pin) => {
+              const isHighlighted = highlightedPinId === pin.id;
+              const isEditing = editingPinId === pin.id;
+              return (
+                <div
+                  key={pin.id}
+                  onClick={() => onSelectPin(pin)}
+                  className={`px-3 py-1.5 flex items-center justify-between text-[11.5px] cursor-pointer transition-colors ${
+                    isHighlighted ? 'bg-[#FEF2F2]' : 'hover:bg-slate-50'
+                  }`}
+                >
                 <div className="flex items-center gap-2 min-w-0">
                   <span className="shrink-0">{renderPinRowIcon(pin)}</span>
                   <span className="font-semibold text-slate-800 font-mono-tech shrink-0">
@@ -354,28 +401,14 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
               </div>
             );
           })}
+          </div>
         </div>
-      </div>
+      )}
 
-      {/* Bottom Section: Component Properties Inspector */}
-      <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
-        <button
-          type="button"
-          onClick={() => setPropsOpen((v) => !v)}
-          className="h-[32px] px-3 flex items-center justify-between border-b border-[#ECEEF2] bg-white hover:bg-slate-50 shrink-0"
-        >
-          <span className="text-[12.5px] font-semibold text-slate-800">
-            Component Properties
-          </span>
-          {propsOpen ? (
-            <ChevronDown className="w-4 h-4 text-slate-500" />
-          ) : (
-            <ChevronRight className="w-4 h-4 text-slate-500" />
-          )}
-        </button>
-
-        {propsOpen && (
-          <div className="flex-1 overflow-y-auto p-2.5">
+      {/* Tab 2: Full-Height Component Properties Inspector */}
+      {activeTab === 'properties' && (
+        <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
+          <div className="flex-1 overflow-y-auto p-3">
             {selectedBlock ? (
               <div className="space-y-2">
                 <div className="px-2 py-1 border border-[#D8DCE3] rounded-[4px] bg-[#FAFAFC] text-[11.5px] flex items-center gap-1.5">
@@ -619,14 +652,49 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
                   </div>
                 </div>
               </div>
+            ) : selectedNet ? (
+              <div className="space-y-2.5">
+                <div className="px-2 py-1.5 border border-[#D8DCE3] rounded-[4px] bg-[#FAFAFC] text-[11.5px] flex items-center gap-1.5">
+                  <span className="text-slate-500">Wire:</span>
+                  <span className="font-semibold text-slate-900 font-mono-tech truncate">
+                    {selectedNet.name || selectedNet.id}
+                  </span>
+                </div>
+                <div className="space-y-1.5 text-[11.5px]">
+                  <div className="grid grid-cols-[96px_1fr] items-center gap-1.5">
+                    <span className="text-slate-500">Net Type</span>
+                    <span className="font-mono-tech text-slate-800 uppercase">
+                      {selectedNet.netType}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-[96px_1fr] items-center gap-1.5">
+                    <span className="text-slate-500">From</span>
+                    <span className="font-mono-tech text-slate-800 truncate" title={`${selectedFromBlock?.instanceName ?? selectedNet.fromBlockId}.${selectedNet.fromPortId}`}>
+                      {selectedFromBlock?.instanceName ?? selectedNet.fromBlockId}.{selectedNet.fromPortId}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-[96px_1fr] items-center gap-1.5">
+                    <span className="text-slate-500">To</span>
+                    <span className="font-mono-tech text-slate-800 truncate" title={`${selectedToBlock?.instanceName ?? selectedNet.toBlockId}.${selectedNet.toPortId}`}>
+                      {selectedToBlock?.instanceName ?? selectedNet.toBlockId}.{selectedNet.toPortId}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-[96px_1fr] items-center gap-1.5">
+                    <span className="text-slate-500">Net ID</span>
+                    <span className="font-mono-tech text-slate-500 truncate">
+                      {selectedNet.id}
+                    </span>
+                  </div>
+                </div>
+              </div>
             ) : (
-              <div className="text-[11.5px] text-slate-400 py-5 text-center">
-                Select any block or the Wishbone bus line on the schematic canvas to inspect and edit its properties.
+              <div className="text-[11.5px] text-slate-400 py-8 text-center leading-relaxed">
+                Select any block, wire, or the Wishbone bus line on the schematic canvas to inspect and edit its properties.
               </div>
             )}
           </div>
-        )}
-      </div>
+        </div>
+      )}
     </aside>
   );
 };

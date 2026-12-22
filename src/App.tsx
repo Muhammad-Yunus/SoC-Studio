@@ -10,7 +10,10 @@ import { FirmwareEditor } from './components/FirmwareEditor.tsx';
 import { FirmwareExplorerSidebar } from './components/FirmwareExplorerSidebar.tsx';
 import { FirmwareOutlineSidebar } from './components/FirmwareOutlineSidebar.tsx';
 import { NewProjectModal } from './components/NewProjectModal.tsx';
-import { RightBoardAndPropsSidebar } from './components/RightBoardAndPropsSidebar.tsx';
+import {
+  RightBoardAndPropsSidebar,
+  type RightSidebarTab,
+} from './components/RightBoardAndPropsSidebar.tsx';
 import {
   SchematicCanvas,
   type CanvasToolMode,
@@ -121,7 +124,9 @@ export default function App() {
 
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('soc');
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>('blk_uart');
+  const [selectedNet, setSelectedNet] = useState<SchematicNet | null>(null);
   const [busSelected, setBusSelected] = useState(false);
+  const [rightSidebarTab, setRightSidebarTab] = useState<RightSidebarTab>('board');
   const [busConfig, setBusConfig] = useState<WishboneBusConfig>(() => loadBusConfig(INITIAL_PROJECT.id));
   const [highlightedPinId, setHighlightedPinId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'design' | 'code'>('design');
@@ -293,6 +298,7 @@ export default function App() {
     setPinMappings(reconciled.pinMappings);
     const uartOrFirst = reconciled.blocks.find((b) => b.blockType === 'uart') ?? reconciled.blocks[0];
     setSelectedBlockId(uartOrFirst?.id ?? null);
+    setSelectedNet(null);
     setBusSelected(false);
     setBusConfig(loadBusConfig(data.project.id));
     setHighlightedPinId(null);
@@ -1312,22 +1318,40 @@ export default function App() {
     appendLog('info', `Updated physical constraint ${pinId} -> [${normalizedPkg}]`);
   };
 
-  const handleSelectPin = (pin: PinMapping) => {
+  const handleSelectPin = (pin: PinMapping, openProperties = false) => {
     setHighlightedPinId(pin.id);
     setBusSelected(false);
+    setSelectedNet(null);
     setSelectedBlockId(pin.blockId);
+    if (openProperties) {
+      setRightSidebarTab('properties');
+    }
   };
 
   const handleSelectBlock = (blockId: string | null) => {
     setSelectedBlockId(blockId);
     setBusSelected(false);
-    if (blockId) setHighlightedPinId(null);
+    setSelectedNet(null);
+    if (blockId) {
+      setHighlightedPinId(null);
+      setRightSidebarTab('properties');
+    }
   };
 
   const handleSelectBus = () => {
     setSelectedBlockId(null);
+    setSelectedNet(null);
     setHighlightedPinId(null);
     setBusSelected(true);
+    setRightSidebarTab('properties');
+  };
+
+  const handleSelectNet = (net: SchematicNet) => {
+    setSelectedBlockId(null);
+    setBusSelected(false);
+    setHighlightedPinId(null);
+    setSelectedNet(net);
+    setRightSidebarTab('properties');
   };
 
   const handleUpdateBusConfig = (patch: Partial<WishboneBusConfig>) => {
@@ -1673,6 +1697,7 @@ export default function App() {
                     onToolModeChange={setToolMode}
                     onSelectBlock={handleSelectBlock}
                     onSelectBus={handleSelectBus}
+                    onSelectNet={handleSelectNet}
                     onMoveBlock={handleMoveBlock}
                     onDeleteBlock={handleDeleteBlock}
                     onDropLibraryBlock={(item, x, y) => handleAddBlock(item, x, y)}
@@ -1681,7 +1706,7 @@ export default function App() {
                       setBottomTab('terminal');
                       appendLog('info', msg);
                     }}
-                    onSelectPin={handleSelectPin}
+                    onSelectPin={(pin) => handleSelectPin(pin, true)}
                   />
                 ) : (
                   <CodeView
@@ -1709,13 +1734,17 @@ export default function App() {
               </main>
 
               <RightBoardAndPropsSidebar
+                activeTab={rightSidebarTab}
+                onTabChange={setRightSidebarTab}
                 selectedBlock={selectedBlock}
+                selectedNet={selectedNet}
+                blocks={blocks}
                 busSelected={busSelected}
                 busConfig={busConfig}
                 busMetrics={busMetrics}
                 pinMappings={pinMappings}
                 highlightedPinId={highlightedPinId}
-                onSelectPin={handleSelectPin}
+                onSelectPin={(pin) => handleSelectPin(pin, false)}
                 onUpdateBlockProperty={handleUpdateBlockProperty}
                 onUpdateBusConfig={handleUpdateBusConfig}
                 onUpdatePinPackage={handleUpdatePinPackage}
