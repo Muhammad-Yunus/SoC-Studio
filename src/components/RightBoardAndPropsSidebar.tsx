@@ -561,7 +561,25 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
     list.push(p);
     pinUsageByPkg.set(digits, list);
   }
-  const conflictPkgList = [...pinUsageByPkg.entries()].filter(([, list]) => list.length > 1);
+  const crgBlock = blocks?.find((b) => b.blockType === 'crg_pll');
+  const crgResetSource = String(crgBlock?.properties['Reset Source'] ?? 'Pin 3 (S1)');
+  const crgResetPin = crgResetSource.includes('POR')
+    ? null
+    : crgResetSource.includes('S2')
+      ? '4'
+      : '3';
+  const crgResetLabel = crgResetPin === '4' ? 'CRG Reset (S2)' : 'CRG Reset (S1)';
+  const conflictLabelByPkg = new Map<string, string[]>();
+  for (const [pkg, list] of pinUsageByPkg.entries()) {
+    const labels = list.map((p) => p.pinLabel);
+    if (crgResetPin && pkg === crgResetPin) {
+      labels.unshift(crgResetLabel);
+    }
+    if (labels.length > 1) {
+      conflictLabelByPkg.set(pkg, labels);
+    }
+  }
+  const conflictPkgList = [...conflictLabelByPkg.entries()];
   const conflictPkgSet = new Set(conflictPkgList.map(([pkg]) => pkg));
   const resolvedBoard = resolveBoardPinCallouts(orderedPins);
   const totalStageBaseH = BASE_STAGE_H + resolvedBoard.topPad;
@@ -883,7 +901,7 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
             <div
               className="px-2.5 py-1.5 bg-[#FEF2F2] border-b border-[#FECACA] flex items-start gap-1.5 text-[10.5px] leading-tight text-[#991B1B] shrink-0"
               title={conflictPkgList
-                .map(([pkg, list]) => `P${pkg}: ${list.map((p) => p.pinLabel).join(', ')}`)
+                .map(([pkg, labels]) => `P${pkg}: ${labels.join(', ')}`)
                 .join('\n')}
             >
               <AlertTriangle className="w-3.5 h-3.5 text-[#DC2626] shrink-0 mt-[1px]" />
@@ -1382,7 +1400,7 @@ export const RightBoardAndPropsSidebar: React.FC<RightBoardAndPropsSidebarProps>
                     : 'text-[#B45309] font-semibold';
               const isConflict = conflictPkgSet.has(pkgDigits);
               const conflictWith = isConflict
-                ? (pinUsageByPkg.get(pkgDigits) ?? []).filter((p) => p.id !== pin.id).map((p) => p.pinLabel).join(', ')
+                ? (conflictLabelByPkg.get(pkgDigits) ?? []).filter((lbl) => lbl !== pin.pinLabel).join(', ')
                 : '';
               return (
                 <div

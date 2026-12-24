@@ -393,10 +393,13 @@ export function allocatePinsForBlock(
 
     case 'tang_nano_pin': {
       const req = extractPkgDigits(String(blk.properties['Package Pin'] ?? '25')) || '25';
+      const [pkg] = used.has(req)
+        ? pickFreePins(used, 1, TANG_NANO_9K_HEADER_POOL)
+        : (used.add(req), [req]);
       const dirRaw = String(blk.properties['Direction'] ?? 'inout').toLowerCase();
       const dir: PinMapping['direction'] = dirRaw === 'in' ? 'in' : dirRaw === 'out' ? 'out' : 'inout';
       return [
-        makePin(projectId, blk.id, idPrefix, 'pad', inst, req, dir, dir === 'in' ? 'left' : 'right', 78, 'gpio'),
+        makePin(projectId, blk.id, idPrefix, 'pad', inst, pkg, dir, dir === 'in' ? 'left' : 'right', 78, 'gpio'),
       ];
     }
 
@@ -425,6 +428,151 @@ export function allocatePinsForBlock(
   }
 }
 
+function extractSignalBitIndex(pin: PinMapping, fallbackIdx: number): number {
+  const sigMatch = pin.signalName.match(/\[(\d+)\]/);
+  if (sigMatch) return Number(sigMatch[1]);
+  const idMatch = pin.id.match(/_(\d+)$/);
+  if (idMatch) return Number(idMatch[1]);
+  return fallbackIdx;
+}
+
+/**
+ * Resizes bus-style GPIO/PMOD blocks (`gpio_out`, `gpio_in`, `gpio_bidir`, `pmod_8`)
+ * while preserving existing pin assignments ordered by bit index, allocating ONLY the
+ * missing slots from the front of the preferred pool (so Tang Nano 9K onboard LEDs
+ * 10,11,13,14,15,16 are never skipped), and ensuring unique IDs and labels.
+ */
+export function resizeBusPinsForBlock(
+  blk: SchematicBlock,
+  allPins: PinMapping[],
+  targetWidth: number,
+  projectId: number,
+): PinMapping[] {
+  const otherPins = allPins.filter((p) => p.blockId !== blk.id);
+  const existingForBlock = allPins
+    .filter((p) => p.blockId === blk.id)
+    .map((p, idx) => ({ p, sortKey: extractSignalBitIndex(p, idx), origIdx: idx }))
+    .sort((a, b) => a.sortKey - b.sortKey || a.origIdx - b.origIdx)
+    .map((x) => x.p);
+
+  const busMeta: Record<string, {
+    sigPrefix: string;
+    idSuffix: string;
+    preferred: ReadonlyArray<string>;
+    direction: PinMapping['direction'];
+    side: PinMapping['side'];
+    baseY: number;
+    stepY: number;
+    iconKind: PinMapping['iconKind'];
+  }> = {
+    gpio_out: {
+      sigPrefix: 'out',
+      idSuffix: 'out',
+      preferred: TANG_NANO_9K_LED_POOL.map((p) => p.pin),
+      direction: 'out',
+      side: 'right',
+      baseY: 36,
+      stepY: 9,
+      iconKind: 'led',
+    },
+    gpio_in: {
+      sigPrefix: 'in',
+      idSuffix: 'in',
+      preferred: TANG_NANO_9K_BTN_POOL.map((p) => p.pin),
+      direction: 'in',
+      side: 'left',
+      baseY: 52,
+      stepY: 9,
+      iconKind: 'gpio',
+    },
+    gpio_bidir: {
+      sigPrefix: 'io',
+      idSuffix: 'io',
+      preferred: ['40', '41', '42', '48', '49', '51', '53', '54'],
+      direction: 'inout',
+      side: 'right',
+      baseY: 40,
+      stepY: 7,
+      iconKind: 'gpio',
+    },
+    pmod_8: {
+      sigPrefix: 'pmod',
+      idSuffix: 'p',
+      preferred: ['48', '49', '51', '53', '54', '55', '56', '57'],
+      direction: 'inout',
+      side: 'right',
+      baseY: 34,
+      stepY: 7,
+      iconKind: 'gpio',
+    },
+  };
+
+  const meta = busMeta[blk.blockType];
+  if (!meta) return allPins;
+
+  const inst = cleanLabelPrefix(blk.instanceName || blk.blockType);
+  const idPrefix = `pin_${blk.id}`;
+  const kept = existingForBlock.slice(0, targetWidth).map((p, i) => ({
+    ...p,
+    signalName: `${meta.sigPrefix}[${i}]`,
+  }));
+
+  if (kept.length >= targetWidth) {
+    return [...otherPins, ...kept];
+  }
+
+  const usedPkgs = getUsedPinNumbers([...otherPins, ...kept]);
+  const usedIds = new Set([...otherPins, ...kept].map((p) => p.id));
+  const usedLabels = new Set([...otherPins, ...kept].map((p) => p.pinLabel));
+  const otherHasDefaultLeds = otherPins.some((p) => p.pinLabel === 'Pin_LED_0');
+  const isDefaultLedBlock =
+    blk.blockType === 'gpio_out' &&
+    !otherHasDefaultLeds &&
+    (kept.some((p) => /^Pin_LED_\d+$/.test(p.pinLabel)) || kept.length === 0);
+
+  const missingCount = targetWidth - kept.length;
+  const pickedPkgs = pickFreePins(usedPkgs, missingCount, meta.preferred);
+  const added: PinMapping[] = [];
+
+  for (let k = 0; k < missingCount; k++) {
+    const bitIdx = kept.length + k;
+    const pkg = pickedPkgs[k];
+    const baseId = isDefaultLedBlock ? `pin_led_${bitIdx}` : `${idPrefix}_${meta.idSuffix}_${bitIdx}`;
+    let finalId = baseId;
+    let suffix = 1;
+    while (usedIds.has(finalId)) {
+      finalId = `${baseId}_${suffix++}`;
+    }
+    usedIds.add(finalId);
+
+    const baseLabel = isDefaultLedBlock ? `Pin_LED_${bitIdx}` : `Pin_${inst}_${bitIdx}`;
+    let finalLabel = baseLabel;
+    let lblIdx = bitIdx;
+    while (usedLabels.has(finalLabel)) {
+      lblIdx += 1;
+      finalLabel = isDefaultLedBlock ? `Pin_LED_${lblIdx}` : `Pin_${inst}_${lblIdx}`;
+    }
+    usedLabels.add(finalLabel);
+
+    added.push(
+      makePin(
+        projectId,
+        blk.id,
+        finalId,
+        `${meta.sigPrefix}[${bitIdx}]`,
+        finalLabel,
+        pkg,
+        meta.direction,
+        meta.side,
+        Math.min(88, meta.baseY + bitIdx * meta.stepY),
+        meta.iconKind,
+      ),
+    );
+  }
+
+  return [...otherPins, ...kept, ...added];
+}
+
 /**
  * Ensures every existing block in a loaded project has its expected ports (e.g. cs_n on older spi_master)
  * and physical pin mappings (backfilling missing pins cleanly without overwriting user edits).
@@ -448,15 +596,28 @@ export function reconcileBlocksAndPins(
     return blk;
   });
 
+  const seenIds = new Set<string>();
   const nextPins: PinMapping[] = existingPins.map((p) => {
-    const digits = extractPkgDigits(p.packagePin);
-    if (!digits) return p;
-    const expectedStd = getTangNano9kBankInfo(digits).ioStandard;
-    if (p.ioStandard !== expectedStd) {
+    let cur = p;
+    if (seenIds.has(cur.id)) {
+      let suffix = 1;
+      let uniqueId = `${cur.id}_dup${suffix}`;
+      while (seenIds.has(uniqueId)) {
+        suffix += 1;
+        uniqueId = `${cur.id}_dup${suffix}`;
+      }
+      cur = { ...cur, id: uniqueId };
       changed = true;
-      return { ...p, ioStandard: expectedStd };
     }
-    return p;
+    seenIds.add(cur.id);
+    const digits = extractPkgDigits(cur.packagePin);
+    if (!digits) return cur;
+    const expectedStd = getTangNano9kBankInfo(digits).ioStandard;
+    if (cur.ioStandard !== expectedStd) {
+      changed = true;
+      return { ...cur, ioStandard: expectedStd };
+    }
+    return cur;
   });
   for (const blk of nextBlocks) {
     const blockPins = nextPins.filter((p) => p.blockId === blk.id);

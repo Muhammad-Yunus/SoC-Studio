@@ -38,14 +38,14 @@ export const TANG_NANO_9K_LED_POOL: ReadonlyArray<{ pin: string; ioStandard: 'LV
   { pin: '27', ioStandard: 'LVCMOS33' },
 ];
 
-/** Real Sipeed Tang Nano 9K onboard button pins (S1=3, S2=4) + spare header GPIOs */
+/** Free Tang Nano 9K onboard button S2 (P4) + spare header GPIOs (excludes P3/S1 used by default CRG reset) */
 export const TANG_NANO_9K_BTN_POOL: ReadonlyArray<{ pin: string; ioStandard: 'LVCMOS18' | 'LVCMOS33' }> = [
-  { pin: '3', ioStandard: 'LVCMOS18' },
   { pin: '4', ioStandard: 'LVCMOS18' },
   { pin: '28', ioStandard: 'LVCMOS33' },
   { pin: '29', ioStandard: 'LVCMOS33' },
   { pin: '30', ioStandard: 'LVCMOS33' },
   { pin: '31', ioStandard: 'LVCMOS33' },
+  { pin: '32', ioStandard: 'LVCMOS33' },
 ];
 
 export function parseSizeBytes(raw: string | number | boolean | undefined, fallback: number): number {

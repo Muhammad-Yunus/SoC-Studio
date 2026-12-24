@@ -30,7 +30,7 @@ import {
   formatBytesShort,
   parseSizeBytes,
 } from './lib/defaultProject.ts';
-import { allocatePinsForBlock, reconcileBlocksAndPins } from './lib/pinAllocation.ts';
+import { allocatePinsForBlock, reconcileBlocksAndPins, resizeBusPinsForBlock } from './lib/pinAllocation.ts';
 import { TANG_NANO_9K_LVCMOS18_PINS } from './lib/propertyOptions.ts';
 import {
   DEFAULT_WISHBONE_BUS_CONFIG,
@@ -963,12 +963,27 @@ export default function App() {
       ports: item.defaultPorts.map((p) => ({ ...p })),
     };
 
+    // Auto-allocate non-conflicting physical Tang Nano 9K pins for all I/O-capable blocks
+    const autoPins = allocatePinsForBlock(newBlock, pinMappings, activeProject.id);
+    if (
+      autoPins.length > 0 &&
+      (newBlock.blockType === 'tang_nano_pin' ||
+        newBlock.blockType === 'led' ||
+        newBlock.blockType === 'button')
+    ) {
+      const digits = autoPins[0].packagePin.replace(/[^0-9]/g, '');
+      if (digits) {
+        newBlock.properties = {
+          ...newBlock.properties,
+          'Package Pin': digits,
+          'IO Standard': autoPins[0].ioStandard,
+        };
+      }
+    }
     setBlocks((prev) => [...prev, newBlock]);
     setSelectedBlockId(newId);
     setBusSelected(false);
 
-    // Auto-allocate non-conflicting physical Tang Nano 9K pins for all I/O-capable blocks
-    const autoPins = allocatePinsForBlock(newBlock, pinMappings, activeProject.id);
     if (autoPins.length > 0) {
       setPinMappings((prev) => {
         const reconciled = allocatePinsForBlock(newBlock, prev, activeProject.id);
@@ -1056,26 +1071,9 @@ export default function App() {
           ? { ...pt, name: width === 1 ? 'out' : `out[${width - 1}:0]` }
           : pt,
       );
-
-      // Preserve existing user pin assignments and allocate only missing slots without ID/pin collisions
       setPinMappings((prev) => {
-        const otherPins = prev.filter((p) => p.blockId !== blockId);
-        const existingForBlock = prev
-          .filter((p) => p.blockId === blockId)
-          .sort((a, b) => a.id.localeCompare(b.id));
         const updatedBlk: SchematicBlock = { ...targetBlock, properties: nextProps, ports: nextPorts };
-        const allocated = allocatePinsForBlock(updatedBlk, [...otherPins, ...existingForBlock], activeProject.id);
-        const nextForBlock: PinMapping[] = [];
-        for (let i = 0; i < width; i++) {
-          const prevPin = existingForBlock[i];
-          if (prevPin) {
-            nextForBlock.push({ ...prevPin, signalName: `out[${i}]` });
-          } else {
-            const allocPin = allocated[i] ?? allocated[allocated.length - 1];
-            if (allocPin) nextForBlock.push({ ...allocPin, signalName: `out[${i}]` });
-          }
-        }
-        return [...otherPins, ...nextForBlock];
+        return resizeBusPinsForBlock(updatedBlk, prev, width, activeProject.id);
       });
     } else if (targetBlock.blockType === 'gpio_in' && key === 'Width (Bits)') {
       const width = Math.max(1, Math.min(6, Math.round(Number(value) || 1)));
@@ -1086,23 +1084,8 @@ export default function App() {
           : pt,
       );
       setPinMappings((prev) => {
-        const otherPins = prev.filter((p) => p.blockId !== blockId);
-        const existingForBlock = prev
-          .filter((p) => p.blockId === blockId)
-          .sort((a, b) => a.id.localeCompare(b.id));
         const updatedBlk: SchematicBlock = { ...targetBlock, properties: nextProps, ports: nextPorts };
-        const allocated = allocatePinsForBlock(updatedBlk, [...otherPins, ...existingForBlock], activeProject.id);
-        const nextForBlock: PinMapping[] = [];
-        for (let i = 0; i < width; i++) {
-          const prevPin = existingForBlock[i];
-          if (prevPin) {
-            nextForBlock.push({ ...prevPin, signalName: `in[${i}]` });
-          } else {
-            const allocPin = allocated[i] ?? allocated[allocated.length - 1];
-            if (allocPin) nextForBlock.push({ ...allocPin, signalName: `in[${i}]` });
-          }
-        }
-        return [...otherPins, ...nextForBlock];
+        return resizeBusPinsForBlock(updatedBlk, prev, width, activeProject.id);
       });
     } else if (
       (targetBlock.blockType === 'gpio_bidir' || targetBlock.blockType === 'pmod_8') &&
@@ -1117,12 +1100,8 @@ export default function App() {
           : pt,
       );
       setPinMappings((prev) => {
-        const otherPins = prev.filter((p) => p.blockId !== blockId);
         const updatedBlk: SchematicBlock = { ...targetBlock, properties: nextProps, ports: nextPorts };
-        const existingForBlock = prev.filter((p) => p.blockId === blockId);
-        const allocated = allocatePinsForBlock(updatedBlk, otherPins, activeProject.id);
-        const merged = allocated.map((pin, idx) => existingForBlock[idx] ? { ...existingForBlock[idx], signalName: pin.signalName } : pin);
-        return [...otherPins, ...merged];
+        return resizeBusPinsForBlock(updatedBlk, prev, width, activeProject.id);
       });
     } else if (
       (targetBlock.blockType === 'uart' ||
@@ -1203,13 +1182,26 @@ export default function App() {
       (targetBlock.blockType === 'tang_nano_pin' ||
         targetBlock.blockType === 'led' ||
         targetBlock.blockType === 'button') &&
-      (key === 'Package Pin' || key === 'IO Standard' || key === 'Instance Name')
+      (key === 'Package Pin' || key === 'IO Standard' || key === 'Instance Name' || key === 'Direction')
     ) {
-      const digits = String(nextProps['Package Pin'] ?? '14').replace(/[^0-9]/g, '') || '14';
+      const fallbackPin = targetBlock.blockType === 'button' ? '4' : targetBlock.blockType === 'tang_nano_pin' ? '25' : '14';
+      const digits = String(nextProps['Package Pin'] ?? fallbackPin).replace(/[^0-9]/g, '') || fallbackPin;
       const bankStd = TANG_NANO_9K_LVCMOS18_PINS.has(digits) ? 'LVCMOS18' : 'LVCMOS33';
       nextProps['IO Standard'] = bankStd;
       const ioStd = bankStd;
       const inst = String(nextProps['Instance Name'] ?? targetBlock.instanceName);
+      const dirRaw = String(nextProps['Direction'] ?? 'inout').toLowerCase();
+      const mappedDir: PinMapping['direction'] =
+        targetBlock.blockType === 'button'
+          ? 'in'
+          : targetBlock.blockType === 'led'
+            ? 'out'
+            : dirRaw === 'in'
+              ? 'in'
+              : dirRaw === 'out'
+                ? 'out'
+                : 'inout';
+      const mappedSide: PinMapping['side'] = mappedDir === 'in' ? 'left' : 'right';
       setPinMappings((prev) => {
         const exists = prev.some((p) => p.blockId === blockId);
         if (!exists) {
@@ -1219,14 +1211,14 @@ export default function App() {
               id: `pin_${blockId}`,
               projectId: activeProject.id,
               blockId,
-              signalName: targetBlock.blockType === 'button' ? 'btn_out' : 'pad',
+              signalName: targetBlock.blockType === 'button' ? 'btn_out' : targetBlock.blockType === 'led' ? 'led_in' : 'pad',
               pinLabel: inst,
               gpioName: `GPIO${digits}`,
               packagePin: `P${digits}`,
               ioStandard: ioStd,
-              direction: targetBlock.blockType === 'button' ? 'in' : 'out',
-              side: targetBlock.blockType === 'button' ? 'left' : 'right',
-              boardY: 80,
+              direction: mappedDir,
+              side: mappedSide,
+              boardY: 78,
               iconKind: targetBlock.blockType === 'led' ? 'led' : 'gpio',
             },
           ];
@@ -1239,6 +1231,8 @@ export default function App() {
                 gpioName: `GPIO${digits}`,
                 packagePin: `P${digits}`,
                 ioStandard: ioStd,
+                direction: mappedDir,
+                side: mappedSide,
               }
             : p,
         );
@@ -1271,6 +1265,7 @@ export default function App() {
         ? 'LVCMOS18'
         : 'LVCMOS33'
       : undefined;
+    const targetPin = pinMappings.find((p) => p.id === pinId);
     setPinMappings((prev) =>
       prev.map((p) =>
         p.id === pinId
@@ -1283,6 +1278,23 @@ export default function App() {
           : p,
       ),
     );
+    if (targetPin && digits) {
+      setBlocks((prev) =>
+        prev.map((b) =>
+          b.id === targetPin.blockId &&
+          (b.blockType === 'led' || b.blockType === 'button' || b.blockType === 'tang_nano_pin')
+            ? {
+                ...b,
+                properties: {
+                  ...b.properties,
+                  'Package Pin': digits,
+                  'IO Standard': nextStd ?? String(b.properties['IO Standard'] ?? 'LVCMOS33'),
+                },
+              }
+            : b,
+        ),
+      );
+    }
     appendLog('info', `Updated physical constraint ${pinId} -> [${normalizedPkg}]`);
   };
 

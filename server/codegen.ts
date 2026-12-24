@@ -814,17 +814,23 @@ export function generateSoCArtifacts(
       suffix += 1;
     }
     usedStandaloneNames.add(uniqueInst.toLowerCase());
-    const pkg = sanitizePinNumber(String(blk.properties['Package Pin'] ?? (blk.blockType === 'button' ? '4' : '14')));
+    const mappedPin = pinMappings.find((p) => p.blockId === blk.id);
+    const defaultPkg = blk.blockType === 'button' ? '4' : blk.blockType === 'tang_nano_pin' ? '25' : '14';
+    const pkg = sanitizePinNumber(
+      mappedPin?.packagePin ?? String(blk.properties['Package Pin'] ?? defaultPkg),
+    );
     const std = getPkgStd(pkg);
     const resName = `studio_io_${uniqueInst.toLowerCase()}`;
     const pullRaw = String(blk.properties['Pull Mode'] ?? 'UP').toUpperCase();
     const pullMode = pullRaw.includes('DOWN') ? 'DOWN' : pullRaw.includes('NONE') ? 'NONE' : 'UP';
-    if (blk.blockType === 'button') {
+    if (blk.blockType === 'button' || (blk.blockType === 'tang_nano_pin' && pullMode !== 'NONE')) {
       ioEntries.push(`    ("${resName}", 0, Pins("${pkg}"), IOStandard("${std}"), Misc("PULL_MODE=${pullMode}")),`);
     } else {
       ioEntries.push(`    ("${resName}", 0, Pins("${pkg}"), IOStandard("${std}")),`);
     }
-    return { blk, inst: uniqueInst, pkg, std, resName, pullMode };
+    const dirRaw = String(blk.properties['Direction'] ?? mappedPin?.direction ?? 'inout').toLowerCase();
+    const dir: 'in' | 'out' | 'inout' = dirRaw === 'in' ? 'in' : dirRaw === 'out' ? 'out' : 'inout';
+    return { blk, inst: uniqueInst, pkg, std, resName, pullMode, dir };
   });
 
   // Detect physical FPGA pin conflicts across active mappings (and CRG reset on S1=P3 / S2=P4)
@@ -1793,6 +1799,11 @@ export function generateSoCArtifacts(
       pyLines.push('');
       pyLines.push(`        # Standalone Button: ${cfg.inst} (Pin ${cfg.pkg}, ${cfg.std}, pull=${cfg.pullMode})`);
       pyLines.push(`        self.${cfg.inst.toLowerCase()} = GPIOIn(platform.request("${cfg.resName}"))`);
+    } else if (cfg.blk.blockType === 'tang_nano_pin') {
+      const ctor = cfg.dir === 'out' ? 'GPIOOut' : cfg.dir === 'in' ? 'GPIOIn' : 'GPIOTristate';
+      pyLines.push('');
+      pyLines.push(`        # Standalone Tang Nano Pin: ${cfg.inst} (Pin ${cfg.pkg}, ${cfg.std}, dir=${cfg.dir}, pull=${cfg.pullMode})`);
+      pyLines.push(`        self.${cfg.inst.toLowerCase()} = ${ctor}(platform.request("${cfg.resName}"))`);
     }
   });
 
