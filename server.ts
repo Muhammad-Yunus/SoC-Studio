@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createServer as createViteServer } from 'vite';
 import {
@@ -2930,11 +2931,26 @@ async function startServer() {
         realGenerated?.parsedMap ?? null,
       );
       const env = buildToolchainEnv();
-      const pythonBin = resolveExecutable(getPythonCandidates());
-      const pacedUploaderPath = path.resolve(process.cwd(), 'server', 'sfl_upload.py');
-      const usePacedUploader = fs.existsSync(pacedUploaderPath);
       const litexTermCandidate = resolveExecutable(['litex_term']);
       const useDirectTerm = path.isAbsolute(litexTermCandidate) && fs.existsSync(litexTermCandidate);
+      const siblingPython = useDirectTerm
+        ? path.join(path.dirname(litexTermCandidate), IS_WINDOWS ? 'python.exe' : 'python3')
+        : '';
+      const pythonBin =
+        siblingPython && fs.existsSync(siblingPython)
+          ? siblingPython
+          : resolveExecutable(getPythonCandidates());
+
+      const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+      const pacedUploaderCandidates = [
+        path.resolve(moduleDir, 'server', 'sfl_upload.py'),
+        path.resolve(moduleDir, '..', 'server', 'sfl_upload.py'),
+        path.resolve(process.cwd(), 'server', 'sfl_upload.py'),
+      ];
+      const pacedUploaderPath =
+        pacedUploaderCandidates.find((candidate) => fs.existsSync(candidate)) ??
+        pacedUploaderCandidates[0];
+      const usePacedUploader = fs.existsSync(pacedUploaderPath);
 
       const cmd = usePacedUploader ? pythonBin : useDirectTerm ? litexTermCandidate : pythonBin;
       const baseArgs = [
@@ -2987,6 +3003,11 @@ async function startServer() {
           'info',
           `[UART Upload] Using paced SFL mode (chunk=32B, sub=8B, outstanding=1, --kernel-adr ${params.sramBaseHex}) to avoid Windows BL702 ~296B stall.`,
         );
+      } else {
+        pushLog(
+          'warn',
+          `[UART Upload] server/sfl_upload.py not found (checked ${pacedUploaderCandidates.join(', ')}). Falling back to unpaced litex_term --safe, which commonly stalls at ~46% (~294B) on Windows BL702 + PicoRV32.`,
+        );
       }
       pushLog('info', `$ ${path.basename(cmd)} ${args.join(' ')}`);
 
@@ -3029,7 +3050,7 @@ async function startServer() {
             } else {
               pushLog(
                 'warn',
-                'Serial upload timed out after 60s. Close other serial terminals and press S2 AFTER starting upload.',
+                'Serial upload timed out after 75s. Close other serial terminals and press S2 AFTER starting upload.',
               );
             }
           }
@@ -3038,7 +3059,7 @@ async function startServer() {
           } catch {
             // ignore
           }
-        }, 60_000);
+        }, 75_000);
         const handleLine = (kind: 'stdout' | 'stderr', line: string) => {
           const cleaned = stripAnsi(line).trimEnd();
           const trimmed = cleaned.trim();
@@ -3060,7 +3081,7 @@ async function startServer() {
             /executing booted program|upload complete|uploaded \d+ bytes|bare-metal firmware boot/i.test(trimmed)
           ) {
             uploadCompleted = true;
-            // Allow ~5s of live UART output so the boot banner/ticks appear, then release COM port cleanly.
+            // Allow ~5s of live UART output (7s safety cap so sfl_upload.py exits cleanly first).
             postBootTimer = setTimeout(() => {
               finishedByBoot = true;
               try {
@@ -3068,7 +3089,7 @@ async function startServer() {
               } catch {
                 // ignore
               }
-            }, 5_000);
+            }, 7_000);
           }
         };
         const attach = (stream: NodeJS.ReadableStream | null, kind: 'stdout' | 'stderr') => {

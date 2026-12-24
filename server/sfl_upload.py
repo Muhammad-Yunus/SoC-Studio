@@ -23,8 +23,23 @@ import sys
 import time
 from typing import Tuple
 
-import serial  # type: ignore
-from litex.tools import litex_term as lt  # type: ignore
+try:
+    import serial  # type: ignore
+except ImportError:
+    print(
+        "[LITEX-TERM] Missing Python package 'pyserial'. Install it in the LiteX venv: pip install pyserial",
+        flush=True,
+    )
+    raise SystemExit(2)
+
+try:
+    from litex.tools import litex_term as lt  # type: ignore
+except ImportError:
+    print(
+        "[LITEX-TERM] Missing Python module 'litex.tools.litex_term'. Run with the LiteX venv Python.",
+        flush=True,
+    )
+    raise SystemExit(2)
 
 
 def _as_bytes(val, fallback: bytes) -> bytes:
@@ -224,6 +239,8 @@ def main() -> int:
         line_buf = bytearray()
         magic_matched = False
 
+        magic_req_norm = magic_req.replace(b"\r", b"")
+
         # Send a single newline in case BIOS prompt is waiting; harmless during boot
         while time.monotonic() < magic_deadline:
             raw = ser.read(64)
@@ -235,10 +252,13 @@ def main() -> int:
                 elif byte != 0x0D:
                     line_buf.append(byte)
 
+                # Ignore CR so both LF and CRLF BIOS line endings match magic_req reliably
+                if byte == 0x0D:
+                    continue
                 magic_window.append(byte)
-                if len(magic_window) > len(magic_req):
+                if len(magic_window) > len(magic_req_norm):
                     del magic_window[0]
-                if bytes(magic_window) == magic_req:
+                if bytes(magic_window) == magic_req_norm:
                     _emit_line(line_buf)
                     magic_matched = True
                     break
@@ -279,14 +299,16 @@ def main() -> int:
             last_extra = b""
 
             for attempt in range(1, args.retries + 1):
+                cur_sub = sub_chunk if attempt == 1 else max(1, sub_chunk // (2 ** min(attempt - 1, 3)))
+                cur_delay = byte_delay_s if attempt == 1 else max(byte_delay_s, 0.001) * attempt
                 if attempt > 1:
-                    time.sleep(0.015 * attempt)
+                    time.sleep(0.02 * attempt)
                     try:
                         ser.reset_input_buffer()
                     except Exception:
                         pass
                 try:
-                    _paced_write(ser, encoded, sub_chunk=sub_chunk, byte_delay_s=byte_delay_s)
+                    _paced_write(ser, encoded, sub_chunk=cur_sub, byte_delay_s=cur_delay)
                 except serial.SerialTimeoutException:
                     last_status = "write_timeout"
                     continue
