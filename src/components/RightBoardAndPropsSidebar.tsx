@@ -68,7 +68,7 @@ interface RightBoardAndPropsSidebarProps {
   onUpdatePinPackage: (pinId: string, packagePin: string) => void;
 }
 
-const TANG_NANO_9K_IMG = '/assets/aistudio/sipeed_tang_nano_9k_rot180.webp';
+const TANG_NANO_9K_IMG = '/assets/boards/sipeed_tang_nano_9k_rot180.webp';
 
 const PIN_DISPLAY_ORDER: Record<string, number> = {
   pin_uart_tx: 1,
@@ -85,7 +85,7 @@ const PIN_DISPLAY_ORDER: Record<string, number> = {
 };
 
 /**
- * Sub-pixel measured through-hole centers from /assets/aistudio/sipeed_tang_nano_9k_rot180.webp
+ * Sub-pixel measured through-hole centers from /assets/boards/sipeed_tang_nano_9k_rot180.webp
  * (1214x3392, USB-C + S2/S1 at TOP, HDMI at BOTTOM) projected onto SVG viewBox centered at x=134.
  * Labels match official Sipeed Tang Nano 9K Pin Definition diagram.
  */
