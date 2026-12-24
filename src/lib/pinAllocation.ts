@@ -1,11 +1,12 @@
 import type { PinMapping, SchematicBlock } from '../types/soc.ts';
 import { TANG_NANO_9K_BTN_POOL, TANG_NANO_9K_LED_POOL } from './defaultProject.ts';
-import { TANG_NANO_9K_LVCMOS18_PINS } from './propertyOptions.ts';
+import { getTangNano9kBankInfo } from './propertyOptions.ts';
 
 /**
  * Free 3.3V header GPIOs on Sipeed Tang Nano 9K (GW1NR-LV9QN88PC6/I5).
  * Excludes clk27 (52), reset S1 (3), onboard BL702 UART (17, 18),
- * onboard LEDs (10,11,13,14,15,16), button S2 (4), and SPI Flash (59-62).
+ * onboard LEDs (10,11,13,14,15,16), button S2 (4), SPI Flash (59-62),
+ * and Bank 3 1.8V header pins (79-86) so generic 3.3V peripherals never land on 1.8V rails.
  */
 export const TANG_NANO_9K_HEADER_POOL: ReadonlyArray<string> = [
   '25', '26', '27', '28', '29', '30', '31', '32',
@@ -20,7 +21,7 @@ function extractPkgDigits(pkg: string): string {
 }
 
 function pinIoStandard(pin: string): 'LVCMOS18' | 'LVCMOS33' {
-  return TANG_NANO_9K_LVCMOS18_PINS.has(pin) ? 'LVCMOS18' : 'LVCMOS33';
+  return getTangNano9kBankInfo(pin).ioStandard;
 }
 
 function cleanLabelPrefix(raw: string): string {
@@ -139,7 +140,7 @@ export function allocatePinsForBlock(
     }
 
     case 'uart_bridge': {
-      const [tx, rx] = pickFreePins(used, 2, ['76', '77']);
+      const [tx, rx] = pickFreePins(used, 2, ['30', '31']);
       return [
         makePin(projectId, blk.id, `${idPrefix}_tx`, 'tx', `Pin_${inst}_TX`, tx, 'out', 'left', 58, 'uart'),
         makePin(projectId, blk.id, `${idPrefix}_rx`, 'rx', `Pin_${inst}_RX`, rx, 'in', 'left', 66, 'uart'),
@@ -298,6 +299,47 @@ export function allocatePinsForBlock(
       ];
     }
 
+    case 'rgb_lcd_40pin': {
+      // Official Sipeed Tang Nano 9K 40-pin FPC RGB565 LCD connector (matches Pin Definition diagram)
+      // Left header: DE=33, VS=34, HS=40, CK=35, B7..B3=41,42,51,53,54, G7..G3=55,56,57,68,69
+      // Right header: BL=86, R3..R7=75,74,73,72,71, G2=70
+      return [
+        makePin(projectId, blk.id, `${idPrefix}_de`, 'de', `Pin_${inst}_DE`, '33', 'out', 'left', 78, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_vsync`, 'vsync', `Pin_${inst}_VS`, '34', 'out', 'left', 84, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_hsync`, 'hsync', `Pin_${inst}_HS`, '40', 'out', 'left', 90, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_clk`, 'clk', `Pin_${inst}_CLK`, '35', 'out', 'left', 96, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_b7`, 'b7', `Pin_${inst}_B7`, '41', 'out', 'left', 102, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_b6`, 'b6', `Pin_${inst}_B6`, '42', 'out', 'left', 108, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_b5`, 'b5', `Pin_${inst}_B5`, '51', 'out', 'left', 115, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_b4`, 'b4', `Pin_${inst}_B4`, '53', 'out', 'left', 121, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_b3`, 'b3', `Pin_${inst}_B3`, '54', 'out', 'left', 127, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_g7`, 'g7', `Pin_${inst}_G7`, '55', 'out', 'left', 133, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_g6`, 'g6', `Pin_${inst}_G6`, '56', 'out', 'left', 139, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_g5`, 'g5', `Pin_${inst}_G5`, '57', 'out', 'left', 145, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_g4`, 'g4', `Pin_${inst}_G4`, '68', 'out', 'left', 151, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_g3`, 'g3', `Pin_${inst}_G3`, '69', 'out', 'left', 157, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_bl`, 'bl', `Pin_${inst}_BL`, '86', 'out', 'right', 24, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_r3`, 'r3', `Pin_${inst}_R3`, '75', 'out', 'right', 84, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_r4`, 'r4', `Pin_${inst}_R4`, '74', 'out', 'right', 90, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_r5`, 'r5', `Pin_${inst}_R5`, '73', 'out', 'right', 96, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_r6`, 'r6', `Pin_${inst}_R6`, '72', 'out', 'right', 102, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_r7`, 'r7', `Pin_${inst}_R7`, '71', 'out', 'right', 108, 'gpio'),
+        makePin(projectId, blk.id, `${idPrefix}_g2`, 'g2', `Pin_${inst}_G2`, '70', 'out', 'right', 114, 'gpio'),
+      ];
+    }
+
+    case 'spi_lcd_st7789': {
+      // Official Sipeed Tang Nano 9K 8-pin FPC SPI LCD connector (ST7789V/VW 1.14" IPS 135x240)
+      // CLK=76, DIN(MOSI)=77, RS(DC)=49, CS=48, RST=47 (internal FPC-only pin)
+      return [
+        makePin(projectId, blk.id, `${idPrefix}_sclk`, 'sclk', `Pin_${inst}_CLK`, '76', 'out', 'right', 78, 'spi'),
+        makePin(projectId, blk.id, `${idPrefix}_mosi`, 'mosi', `Pin_${inst}_DIN`, '77', 'out', 'right', 72, 'spi'),
+        makePin(projectId, blk.id, `${idPrefix}_dc`, 'dc', `Pin_${inst}_RS`, '49', 'out', 'right', 132, 'spi'),
+        makePin(projectId, blk.id, `${idPrefix}_cs_n`, 'cs_n', `Pin_${inst}_CS`, '48', 'out', 'right', 126, 'spi'),
+        makePin(projectId, blk.id, `${idPrefix}_rst_n`, 'rst_n', `Pin_${inst}_RST`, '47', 'out', 'right', 124, 'spi'),
+      ];
+    }
+
     case 'ws2812': {
       const [dout] = pickFreePins(used, 1, ['34', '35', '33']);
       return [
@@ -406,7 +448,16 @@ export function reconcileBlocksAndPins(
     return blk;
   });
 
-  const nextPins: PinMapping[] = [...existingPins];
+  const nextPins: PinMapping[] = existingPins.map((p) => {
+    const digits = extractPkgDigits(p.packagePin);
+    if (!digits) return p;
+    const expectedStd = getTangNano9kBankInfo(digits).ioStandard;
+    if (p.ioStandard !== expectedStd) {
+      changed = true;
+      return { ...p, ioStandard: expectedStd };
+    }
+    return p;
+  });
   for (const blk of nextBlocks) {
     const blockPins = nextPins.filter((p) => p.blockId === blk.id);
     if (blockPins.length === 0) {

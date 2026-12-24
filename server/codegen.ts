@@ -11,6 +11,7 @@ import {
   parseSizeBytes,
 } from '../src/lib/defaultProject.ts';
 import { reconcileBlocksAndPins } from '../src/lib/pinAllocation.ts';
+import { getTangNano9kBankInfo } from '../src/lib/propertyOptions.ts';
 import type { ParsedLitexMemoryMap } from './firmware.ts';
 
 const SAFE_IDENT_RE = /^[a-zA-Z0-9_-]+$/;
@@ -53,7 +54,12 @@ function parseFirstInt(raw: string | number | boolean | undefined, fallback: num
 
 function getPinStd(pin: PinMapping | undefined, fallback: 'LVCMOS18' | 'LVCMOS33' = 'LVCMOS33'): 'LVCMOS18' | 'LVCMOS33' {
   if (!pin) return fallback;
-  return pin.ioStandard === 'LVCMOS18' ? 'LVCMOS18' : 'LVCMOS33';
+  const digits = sanitizePinNumber(pin.packagePin);
+  return digits ? getTangNano9kBankInfo(digits).ioStandard : fallback;
+}
+
+function getPkgStd(pkgDigits: string): 'LVCMOS18' | 'LVCMOS33' {
+  return getTangNano9kBankInfo(sanitizePinNumber(pkgDigits)).ioStandard;
 }
 
 function sanitizePyString(raw: string | number | boolean | undefined, fallback: string): string {
@@ -164,6 +170,8 @@ export function generateSoCArtifacts(
   const i2sAudioBlocks = blocks.filter((b) => b.blockType === 'i2s_audio');
   const sdcardBlocks = blocks.filter((b) => b.blockType === 'spi_sdcard');
   const hdmiBlocks = blocks.filter((b) => b.blockType === 'hdmi_video');
+  const rgbLcdBlocks = blocks.filter((b) => b.blockType === 'rgb_lcd_40pin');
+  const spiLcdBlocks = blocks.filter((b) => b.blockType === 'spi_lcd_st7789');
   const ws2812Blocks = blocks.filter((b) => b.blockType === 'ws2812');
   const rgbLedBlocks = blocks.filter((b) => b.blockType === 'rgb_led');
   const encoderBlocks = blocks.filter((b) => b.blockType === 'encoder');
@@ -236,13 +244,22 @@ export function generateSoCArtifacts(
     }
 
     const resName = `studio_leds_${idx}`;
-    const all18 = resolvedPins.every((p) => p.ioStandard === 'LVCMOS18');
-    const ioStd = all18 ? 'LVCMOS18' : 'LVCMOS33';
-    ioEntries.push(
-      `    ("${resName}", 0, Pins("${resolvedPins.map((p) => p.pkg).join(' ')}"), IOStandard("${ioStd}")),`,
-    );
+    const hasMixedVoltage = resolvedPins.some((p) => p.ioStandard !== resolvedPins[0]?.ioStandard);
+    if (hasMixedVoltage) {
+      ioEntries.push(`    # Mixed Bank voltage (${inst}): split per pin so 1.8V Bank 3 & 3.3V Bank 0/1/2 match VCCIO`);
+      resolvedPins.forEach((p, i) => {
+        ioEntries.push(
+          `    ("${resName}_${i}", 0, Pins("${p.pkg}"), IOStandard("${p.ioStandard}")),`,
+        );
+      });
+    } else {
+      const ioStd = resolvedPins[0]?.ioStandard ?? 'LVCMOS33';
+      ioEntries.push(
+        `    ("${resName}", 0, Pins("${resolvedPins.map((p) => p.pkg).join(' ')}"), IOStandard("${ioStd}")),`,
+      );
+    }
 
-    return { blk, inst, width, isActiveLow, resName, resolvedPins };
+    return { blk, inst, width, isActiveLow, resName, resolvedPins, hasMixedVoltage };
   });
 
   // Exact GPIOIn pin specs per block matching Width (Bits) and Pull Mode
@@ -268,13 +285,22 @@ export function generateSoCArtifacts(
     }
 
     const resName = `studio_gpio_in_${idx}`;
-    const all18 = resolvedPins.every((p) => p.ioStandard === 'LVCMOS18');
-    const ioStd = all18 ? 'LVCMOS18' : 'LVCMOS33';
-    ioEntries.push(
-      `    ("${resName}", 0, Pins("${resolvedPins.map((p) => p.pkg).join(' ')}"), IOStandard("${ioStd}"), Misc("PULL_MODE=${pullMode}")),`,
-    );
+    const hasMixedVoltage = resolvedPins.some((p) => p.ioStandard !== resolvedPins[0]?.ioStandard);
+    if (hasMixedVoltage) {
+      ioEntries.push(`    # Mixed Bank voltage (${inst}): split per pin so 1.8V Bank 3 & 3.3V Bank 0/1/2 match VCCIO`);
+      resolvedPins.forEach((p, i) => {
+        ioEntries.push(
+          `    ("${resName}_${i}", 0, Pins("${p.pkg}"), IOStandard("${p.ioStandard}"), Misc("PULL_MODE=${pullMode}")),`,
+        );
+      });
+    } else {
+      const ioStd = resolvedPins[0]?.ioStandard ?? 'LVCMOS33';
+      ioEntries.push(
+        `    ("${resName}", 0, Pins("${resolvedPins.map((p) => p.pkg).join(' ')}"), IOStandard("${ioStd}"), Misc("PULL_MODE=${pullMode}")),`,
+      );
+    }
 
-    return { blk, inst, width, pullMode, resName, resolvedPins };
+    return { blk, inst, width, pullMode, resName, resolvedPins, hasMixedVoltage };
   });
 
   // GPIOTristate (bidirectional)
@@ -284,13 +310,27 @@ export function generateSoCArtifacts(
     const width = Math.max(1, Math.min(8, Math.round(Number(blk.properties['Width (Bits)'] ?? blockPins.length) || 4)));
     const pullRaw = String(blk.properties['Pull Mode'] ?? 'NONE').toUpperCase();
     const pullMode = pullRaw.includes('DOWN') ? 'DOWN' : pullRaw.includes('UP') ? 'UP' : 'NONE';
-    const pkgs = blockPins.slice(0, width).map((p) => sanitizePinNumber(p.packagePin));
-    const ioStd = blockPins.every((p) => p.ioStandard === 'LVCMOS18') ? 'LVCMOS18' : 'LVCMOS33';
+    const resolvedPins = blockPins.slice(0, width).map((p) => {
+      const pkg = sanitizePinNumber(p.packagePin);
+      return { pkg, ioStandard: getPkgStd(pkg) };
+    });
+    const pkgs = resolvedPins.map((p) => p.pkg);
     const resName = `studio_gpio_io_${idx}`;
-    ioEntries.push(
-      `    ("${resName}", 0, Pins("${pkgs.join(' ')}"), IOStandard("${ioStd}"), Misc("PULL_MODE=${pullMode}")),`,
-    );
-    return { blk, inst, width: pkgs.length, pullMode, resName, pkgs };
+    const hasMixedVoltage = resolvedPins.some((p) => p.ioStandard !== resolvedPins[0]?.ioStandard);
+    if (hasMixedVoltage) {
+      ioEntries.push(`    # Mixed Bank voltage (${inst}): split per pin so 1.8V Bank 3 & 3.3V Bank 0/1/2 match VCCIO`);
+      resolvedPins.forEach((p, i) => {
+        ioEntries.push(
+          `    ("${resName}_${i}", 0, Pins("${p.pkg}"), IOStandard("${p.ioStandard}"), Misc("PULL_MODE=${pullMode}")),`,
+        );
+      });
+    } else {
+      const ioStd = resolvedPins[0]?.ioStandard ?? 'LVCMOS33';
+      ioEntries.push(
+        `    ("${resName}", 0, Pins("${pkgs.join(' ')}"), IOStandard("${ioStd}"), Misc("PULL_MODE=${pullMode}")),`,
+      );
+    }
+    return { blk, inst, width: pkgs.length, pullMode, resName, pkgs, resolvedPins, hasMixedVoltage };
   });
 
   // PWM — emit exact pin per block (never out-of-range!)
@@ -477,10 +517,23 @@ export function generateSoCArtifacts(
     const width = Math.max(1, Math.min(8, Math.round(Number(blk.properties['Width (Bits)'] ?? bPins.length) || 8)));
     const dirRaw = String(blk.properties['Direction'] ?? 'inout').toLowerCase();
     const dir = dirRaw === 'in' ? 'in' : dirRaw === 'out' ? 'out' : 'inout';
-    const pkgs = bPins.slice(0, width).map((p) => sanitizePinNumber(p.packagePin));
+    const resolvedPins = bPins.slice(0, width).map((p) => {
+      const pkg = sanitizePinNumber(p.packagePin);
+      return { pkg, ioStandard: getPkgStd(pkg) };
+    });
+    const pkgs = resolvedPins.map((p) => p.pkg);
     const resName = `studio_pmod_${idx}`;
-    ioEntries.push(`    ("${resName}", 0, Pins("${pkgs.join(' ')}"), IOStandard("LVCMOS33")),`);
-    return { blk, inst, resName, width: pkgs.length, dir, pkgs };
+    const hasMixedVoltage = resolvedPins.some((p) => p.ioStandard !== resolvedPins[0]?.ioStandard);
+    if (hasMixedVoltage) {
+      ioEntries.push(`    # Mixed Bank voltage (${inst}): split per pin so 1.8V Bank 3 & 3.3V Bank 0/1/2 match VCCIO`);
+      resolvedPins.forEach((p, i) => {
+        ioEntries.push(`    ("${resName}_${i}", 0, Pins("${p.pkg}"), IOStandard("${p.ioStandard}")),`);
+      });
+    } else {
+      const ioStd = resolvedPins[0]?.ioStandard ?? 'LVCMOS33';
+      ioEntries.push(`    ("${resName}", 0, Pins("${pkgs.join(' ')}"), IOStandard("${ioStd}")),`);
+    }
+    return { blk, inst, resName, width: pkgs.length, dir, pkgs, resolvedPins, hasMixedVoltage };
   });
 
   // UARTBone Bridge
@@ -493,8 +546,8 @@ export function generateSoCArtifacts(
     const resName = `studio_uartbone_${idx}`;
     ioEntries.push(
       `    ("${resName}", 0,`,
-      `        Subsignal("tx", Pins("${sanitizePinNumber(tx?.packagePin ?? '68')}"), IOStandard("${getPinStd(tx)}")),`,
-      `        Subsignal("rx", Pins("${sanitizePinNumber(rx?.packagePin ?? '69')}"), IOStandard("${getPinStd(rx)}")),`,
+      `        Subsignal("tx", Pins("${sanitizePinNumber(tx?.packagePin ?? '30')}"), IOStandard("${getPinStd(tx)}")),`,
+      `        Subsignal("rx", Pins("${sanitizePinNumber(rx?.packagePin ?? '31')}"), IOStandard("${getPinStd(rx)}")),`,
       '    ),',
     );
     return { blk, inst, resName, baud };
@@ -590,12 +643,180 @@ export function generateSoCArtifacts(
     ...hdmiBlocks.map((b) => b.id),
   ]);
 
-  // Standalone I/O blocks (tang_nano_pin, led, button)
+  // 40-pin RGB565 TFT LCD (Tang Nano 9K FPC connector, e.g. 4.3" TN 480x272 @ 60Hz)
+  const rgbLcdConfigs = rgbLcdBlocks.map((blk, idx) => {
+    const inst = sanitizeIdentifier(blk.instanceName, `lcd_rgb_${idx}`);
+    const bPins = pinMappings.filter((p) => p.blockId === blk.id);
+    const getPinNum = (sig: string, fallback: string) =>
+      sanitizePinNumber(bPins.find((p) => p.signalName === sig)?.packagePin ?? fallback);
+    const resName = `studio_rgb_lcd_${idx}`;
+    const timingsRaw = String(blk.properties['Timings'] ?? '480x272@60Hz (4.3" TN)');
+    const is800x480 = timingsRaw.includes('800x480');
+    const modeRaw = String(blk.properties['Mode'] ?? 'Colorbars');
+    const modeReset = /solid/i.test(modeRaw)
+      ? 1
+      : /checker|grid/i.test(modeRaw)
+        ? 2
+        : /border|cross/i.test(modeRaw)
+          ? 3
+          : 0;
+    const blReset = /off/i.test(String(blk.properties['Backlight'] ?? 'On')) ? 0 : 1;
+    const activeLowSync = !/high/i.test(String(blk.properties['Sync Polarity'] ?? 'Active Low'));
+
+    const pins = {
+      de: getPinNum('de', '33'),
+      vsync: getPinNum('vsync', '34'),
+      hsync: getPinNum('hsync', '40'),
+      clk: getPinNum('clk', '35'),
+      bl: getPinNum('bl', '86'),
+      r: [
+        getPinNum('r3', '75'),
+        getPinNum('r4', '74'),
+        getPinNum('r5', '73'),
+        getPinNum('r6', '72'),
+        getPinNum('r7', '71'),
+      ],
+      g: [
+        getPinNum('g2', '70'),
+        getPinNum('g3', '69'),
+        getPinNum('g4', '68'),
+        getPinNum('g5', '57'),
+        getPinNum('g6', '56'),
+        getPinNum('g7', '55'),
+      ],
+      b: [
+        getPinNum('b3', '54'),
+        getPinNum('b4', '53'),
+        getPinNum('b5', '51'),
+        getPinNum('b6', '42'),
+        getPinNum('b7', '41'),
+      ],
+    };
+
+    const rStds = pins.r.map(getPkgStd);
+    const gStds = pins.g.map(getPkgStd);
+    const bStds = pins.b.map(getPkgStd);
+    const rMixed = rStds.some((s) => s !== rStds[0]);
+    const gMixed = gStds.some((s) => s !== gStds[0]);
+    const bMixed = bStds.some((s) => s !== bStds[0]);
+    if (rMixed || gMixed || bMixed) {
+      ioEntries.push(`    # WARNING (${inst}): RGB data bus mixes 1.8V (Bank 3) and 3.3V (Bank 0/1/2) pins!`);
+    }
+    ioEntries.push(
+      `    ("${resName}", 0,`,
+      `        Subsignal("clk",   Pins("${pins.clk}"), IOStandard("${getPkgStd(pins.clk)}")),`,
+      `        Subsignal("de",    Pins("${pins.de}"), IOStandard("${getPkgStd(pins.de)}")),`,
+      `        Subsignal("hsync", Pins("${pins.hsync}"), IOStandard("${getPkgStd(pins.hsync)}")),`,
+      `        Subsignal("vsync", Pins("${pins.vsync}"), IOStandard("${getPkgStd(pins.vsync)}")),`,
+      `        Subsignal("bl",    Pins("${pins.bl}"), IOStandard("${getPkgStd(pins.bl)}")),`,
+      `        Subsignal("r",     Pins("${pins.r.join(' ')}"), IOStandard("${rStds[0] ?? 'LVCMOS33'}")),`,
+      `        Subsignal("g",     Pins("${pins.g.join(' ')}"), IOStandard("${gStds[0] ?? 'LVCMOS33'}")),`,
+      `        Subsignal("b",     Pins("${pins.b.join(' ')}"), IOStandard("${bStds[0] ?? 'LVCMOS33'}")),`,
+      '    ),',
+    );
+
+    const timings = is800x480
+      ? { label: '800x480@60Hz', hActive: 800, hFp: 40, hSync: 48, hBp: 40, vActive: 480, vFp: 13, vSync: 3, vBp: 29, pixClkHz: 33_000_000 }
+      : { label: '480x272@60Hz', hActive: 480, hFp: 2, hSync: 41, hBp: 2, vActive: 272, vFp: 2, vSync: 10, vBp: 2, pixClkHz: 9_000_000 };
+
+    return { blk, inst, resName, pins, timings, modeReset, blReset, activeLowSync };
+  });
+
+  // 8-pin FPC SPI LCD (ST7789V/VW 1.14" IPS 135x240 on Tang Nano 9K)
+  const spiLcdConfigs = spiLcdBlocks.map((blk, idx) => {
+    const inst = sanitizeIdentifier(blk.instanceName, `spi_lcd_${idx}`);
+    const bPins = pinMappings.filter((p) => p.blockId === blk.id);
+    const getPinNum = (sig: string, fallback: string) =>
+      sanitizePinNumber(bPins.find((p) => p.signalName === sig)?.packagePin ?? fallback);
+    const resName = `studio_spi_lcd_${idx}`;
+    const resRaw = String(blk.properties['Resolution'] ?? '135x240 (1.14" IPS)');
+    const rotRaw = String(blk.properties['Rotation'] ?? 'Landscape (240×135)');
+    const invOn = !/off/i.test(String(blk.properties['Color Inversion'] ?? 'On'));
+    const spiMhz = Math.max(1, Math.min(27, Number(blk.properties['SPI Clock (MHz)'] ?? 27) || 27));
+    const modeRaw = String(blk.properties['Mode'] ?? 'RGB Stripes');
+    const modeReset = /colorbar/i.test(modeRaw)
+      ? 1
+      : /solid/i.test(modeRaw)
+        ? 2
+        : /checker|grid/i.test(modeRaw)
+          ? 3
+          : 0;
+
+    let width = 240;
+    let height = 135;
+    let colOff = 40;
+    let rowOff = 53;
+    let madctl = 0x70;
+    if (resRaw.includes('240x320')) {
+      const portrait = /portrait/i.test(rotRaw);
+      const flipped = /flip/i.test(rotRaw);
+      width = portrait ? 240 : 320;
+      height = portrait ? 320 : 240;
+      colOff = 0;
+      rowOff = 0;
+      madctl = portrait ? (flipped ? 0xC0 : 0x00) : (flipped ? 0xA0 : 0x70);
+    } else if (resRaw.includes('240x240')) {
+      const portrait = /portrait/i.test(rotRaw);
+      const flipped = /flip/i.test(rotRaw);
+      width = 240;
+      height = 240;
+      colOff = 0;
+      rowOff = portrait && flipped ? 80 : 0;
+      madctl = portrait ? (flipped ? 0xC0 : 0x00) : (flipped ? 0xA0 : 0x70);
+    } else {
+      // Standard Sipeed SP-LCD 1.14" 135x240 ST7789V/VW GRAM offsets
+      const portrait = /portrait/i.test(rotRaw);
+      const flipped = /flip/i.test(rotRaw);
+      if (portrait) {
+        width = 135;
+        height = 240;
+        colOff = flipped ? 53 : 52;
+        rowOff = 40;
+        madctl = flipped ? 0xC0 : 0x00;
+      } else {
+        width = 240;
+        height = 135;
+        colOff = 40;
+        rowOff = flipped ? 52 : 53;
+        madctl = flipped ? 0xA0 : 0x70;
+      }
+    }
+
+    const pins = {
+      clk: getPinNum('sclk', '76'),
+      mosi: getPinNum('mosi', '77'),
+      dc: getPinNum('dc', '49'),
+      cs_n: getPinNum('cs_n', '48'),
+      rst_n: getPinNum('rst_n', '47'),
+    };
+
+    ioEntries.push(
+      `    ("${resName}", 0,`,
+      `        Subsignal("clk",   Pins("${pins.clk}"), IOStandard("${getPkgStd(pins.clk)}")),`,
+      `        Subsignal("mosi",  Pins("${pins.mosi}"), IOStandard("${getPkgStd(pins.mosi)}")),`,
+      `        Subsignal("dc",    Pins("${pins.dc}"), IOStandard("${getPkgStd(pins.dc)}")),`,
+      `        Subsignal("cs_n",  Pins("${pins.cs_n}"), IOStandard("${getPkgStd(pins.cs_n)}")),`,
+      `        Subsignal("rst_n", Pins("${pins.rst_n}"), IOStandard("${getPkgStd(pins.rst_n)}")),`,
+      '    ),',
+    );
+
+    return { blk, inst, resName, pins, width, height, colOff, rowOff, madctl, invOn, spiMhz, modeReset };
+  });
+
+  // Standalone I/O blocks (tang_nano_pin, led, button) — deduplicate resName & attr so duplicate instance names never crash LiteX
+  const usedStandaloneNames = new Set<string>();
   const standaloneConfigs = standaloneIoBlocks.map((blk, idx) => {
-    const inst = sanitizeIdentifier(blk.instanceName, `${blk.blockType}_${idx}`);
+    const baseInst = sanitizeIdentifier(blk.instanceName, `${blk.blockType}_${idx}`);
+    let uniqueInst = baseInst;
+    let suffix = 1;
+    while (usedStandaloneNames.has(uniqueInst.toLowerCase())) {
+      uniqueInst = `${baseInst}_${suffix}`;
+      suffix += 1;
+    }
+    usedStandaloneNames.add(uniqueInst.toLowerCase());
     const pkg = sanitizePinNumber(String(blk.properties['Package Pin'] ?? (blk.blockType === 'button' ? '4' : '14')));
-    const std = blk.properties['IO Standard'] === 'LVCMOS18' ? 'LVCMOS18' : 'LVCMOS33';
-    const resName = `studio_io_${inst.toLowerCase()}`;
+    const std = getPkgStd(pkg);
+    const resName = `studio_io_${uniqueInst.toLowerCase()}`;
     const pullRaw = String(blk.properties['Pull Mode'] ?? 'UP').toUpperCase();
     const pullMode = pullRaw.includes('DOWN') ? 'DOWN' : pullRaw.includes('NONE') ? 'NONE' : 'UP';
     if (blk.blockType === 'button') {
@@ -603,8 +824,31 @@ export function generateSoCArtifacts(
     } else {
       ioEntries.push(`    ("${resName}", 0, Pins("${pkg}"), IOStandard("${std}")),`);
     }
-    return { blk, inst, pkg, std, resName, pullMode };
+    return { blk, inst: uniqueInst, pkg, std, resName, pullMode };
   });
+
+  // Detect physical FPGA pin conflicts across active mappings (and CRG reset on S1=P3 / S2=P4)
+  const pinUsageByPkg = new Map<string, string[]>();
+  for (const pin of effectiveCstPins) {
+    const pkg = sanitizePinNumber(pin.packagePin);
+    const list = pinUsageByPkg.get(pkg) ?? [];
+    list.push(pin.pinLabel);
+    pinUsageByPkg.set(pkg, list);
+  }
+  const pinConflictMessages: string[] = [];
+  for (const [pkg, labels] of pinUsageByPkg.entries()) {
+    if (labels.length > 1) {
+      const bi = getTangNano9kBankInfo(pkg);
+      pinConflictMessages.push(`Pin ${pkg} (Bank ${bi.bank} ${bi.voltage}) is assigned multiple times: ${labels.join(', ')}`);
+    }
+  }
+  if (!crgResetSource.includes('POR')) {
+    const rstPin = crgResetSource.includes('S2') ? '4' : '3';
+    const rstName = crgResetSource.includes('S2') ? 'S2' : 'S1';
+    if (pinUsageByPkg.has(rstPin)) {
+      pinConflictMessages.push(`Pin ${rstPin} (${rstName}, Bank 3 1.8V) is used by both CRG reset and ${pinUsageByPkg.get(rstPin)!.join(', ')}`);
+    }
+  }
 
   // 1. target_tang_nano_9k.py
   const pyLines: string[] = [
@@ -635,7 +879,15 @@ export function generateSoCArtifacts(
     ...(hasHdmi ? ['from litex.soc.cores.video import VideoGowinHDMIPHY'] : []),
     'from litex.build.generic_platform import Pins, IOStandard, Subsignal, Misc',
     '',
+    ...(pinConflictMessages.length > 0
+      ? [
+          '# WARNING: Physical pin conflicts detected — resolve before synthesis:',
+          ...pinConflictMessages.map((msg) => `#   - ${msg}`),
+          '',
+        ]
+      : []),
     '# Physical Pin Extensions (synced live from Canvas & Board View)',
+    '# Tang Nano 9K Bank Voltages: Bank 1 & 2 = 3.3V (LVCMOS33; P68-77 die B0), Bank 3 (3,4,10,11,13-16,79-86) = 1.8V (LVCMOS18)',
     '_studio_io = [',
     ...ioEntries,
     ']',
@@ -887,15 +1139,308 @@ export function generateSoCArtifacts(
     );
   }
 
-  // Emit custom CSR classes matching actual Register Width & Reset Value
-  csrBlocks.forEach((blk, idx) => {
-    const inst = sanitizeIdentifier(blk.instanceName, `csr_regs_${idx}`);
+  if (rgbLcdConfigs.length > 0) {
+    pyLines.push(
+      'class _StudioRGBLCD40Pin(LiteXModule):',
+      '    """Self-contained 40-pin FPC RGB565 TFT LCD timing & pattern generator (Tang Nano 9K)."""',
+      '    def __init__(self, pads, sys_clk_freq, h_active=480, h_fp=2, h_sync=41, h_bp=2,',
+      '                 v_active=272, v_fp=2, v_sync=10, v_bp=2, pix_clk_hz=9_000_000,',
+      '                 mode_reset=0, bl_reset=1, active_low_sync=True):',
+      '        self.enable    = CSRStorage(1,  reset=1,      description="1 to enable RGB LCD scanout")',
+      '        self.backlight = CSRStorage(1,  reset=bl_reset, description="LCD backlight pin (P86)")',
+      '        self.mode      = CSRStorage(2,  reset=mode_reset, description="0=Colorbars, 1=Solid, 2=Grid, 3=Border")',
+      '        self.color     = CSRStorage(16, reset=0x07E0, description="RGB565 color for Solid Fill mode")',
+      '        self.frame_cnt = CSRStatus(32,  description="Elapsed VSYNC frame counter")',
+      '',
+      '        h_total = h_active + h_fp + h_sync + h_bp',
+      '        v_total = v_active + v_fp + v_sync + v_bp',
+      '        # Generate pixel tick inside sys domain (no extra PLL consumed on GW1NR-9C)',
+      '        pix_div = max(1, int(round(sys_clk_freq / float(pix_clk_hz))))',
+      '        pix_tick = Signal()',
+      '        if pix_div <= 1:',
+      '            self.comb += [',
+      '                pix_tick.eq(1),',
+      '                pads.clk.eq(ClockSignal("sys")),',
+      '            ]',
+      '        else:',
+      '            div_cnt = Signal(max=pix_div)',
+      '            lcd_clk_r = Signal()',
+      '            self.sync += [',
+      '                pix_tick.eq(0),',
+      '                If(div_cnt >= (pix_div - 1),',
+      '                    div_cnt.eq(0),',
+      '                    pix_tick.eq(1),',
+      '                    lcd_clk_r.eq(0),',
+      '                ).Else(',
+      '                    div_cnt.eq(div_cnt + 1),',
+      '                    If(div_cnt == (pix_div // 2), lcd_clk_r.eq(1)),',
+      '                ),',
+      '            ]',
+      '            self.comb += pads.clk.eq(lcd_clk_r)',
+      '',
+      '        h_cnt = Signal(max=h_total)',
+      '        v_cnt = Signal(max=v_total)',
+      '        frames = Signal(32)',
+      '        self.sync += [',
+      '            If(self.enable.storage & pix_tick,',
+      '                If(h_cnt >= (h_total - 1),',
+      '                    h_cnt.eq(0),',
+      '                    If(v_cnt >= (v_total - 1),',
+      '                        v_cnt.eq(0),',
+      '                        frames.eq(frames + 1),',
+      '                    ).Else(',
+      '                        v_cnt.eq(v_cnt + 1),',
+      '                    ),',
+      '                ).Else(',
+      '                    h_cnt.eq(h_cnt + 1),',
+      '                ),',
+      '            ),',
+      '        ]',
+      '        self.comb += self.frame_cnt.status.eq(frames)',
+      '',
+      '        de_sig = Signal()',
+      '        hs_raw = Signal()',
+      '        vs_raw = Signal()',
+      '        self.comb += [',
+      '            de_sig.eq(self.enable.storage & (h_cnt < h_active) & (v_cnt < v_active)),',
+      '            hs_raw.eq((h_cnt >= (h_active + h_fp)) & (h_cnt < (h_active + h_fp + h_sync))),',
+      '            vs_raw.eq((v_cnt >= (v_active + v_fp)) & (v_cnt < (v_active + v_fp + v_sync))),',
+      '            pads.de.eq(de_sig),',
+      '            pads.bl.eq(self.backlight.storage),',
+      '            pads.hsync.eq(~hs_raw if active_low_sync else hs_raw),',
+      '            pads.vsync.eq(~vs_raw if active_low_sync else vs_raw),',
+      '        ]',
+      '',
+      '        # Pattern generator (RGB565 -> r[4:0]=R7..R3, g[5:0]=G7..G2, b[4:0]=B7..B3)',
+      '        bar_w = max(1, h_active // 8)',
+      '        bar_r = Signal(5)',
+      '        bar_g = Signal(6)',
+      '        bar_b = Signal(5)',
+      '        self.comb += [',
+      '            If(h_cnt < bar_w * 1,      bar_r.eq(0x1F), bar_g.eq(0x3F), bar_b.eq(0x1F)).',
+      '            Elif(h_cnt < bar_w * 2,    bar_r.eq(0x1F), bar_g.eq(0x3F), bar_b.eq(0x00)).',
+      '            Elif(h_cnt < bar_w * 3,    bar_r.eq(0x00), bar_g.eq(0x3F), bar_b.eq(0x1F)).',
+      '            Elif(h_cnt < bar_w * 4,    bar_r.eq(0x00), bar_g.eq(0x3F), bar_b.eq(0x00)).',
+      '            Elif(h_cnt < bar_w * 5,    bar_r.eq(0x1F), bar_g.eq(0x00), bar_b.eq(0x1F)).',
+      '            Elif(h_cnt < bar_w * 6,    bar_r.eq(0x1F), bar_g.eq(0x00), bar_b.eq(0x00)).',
+      '            Elif(h_cnt < bar_w * 7,    bar_r.eq(0x00), bar_g.eq(0x00), bar_b.eq(0x1F)).',
+      '            Else(                      bar_r.eq(0x00), bar_g.eq(0x00), bar_b.eq(0x00)),',
+      '        ]',
+      '        is_checker = (h_cnt[5] ^ v_cnt[5])',
+      '        is_border  = (h_cnt < 4) | (h_cnt >= (h_active - 4)) | (v_cnt < 4) | (v_cnt >= (v_active - 4))',
+      '        is_cross   = (h_cnt == (h_active // 2)) | (v_cnt == (v_active // 2))',
+      '        self.comb += [',
+      '            If(~de_sig,',
+      '                pads.r.eq(0), pads.g.eq(0), pads.b.eq(0),',
+      '            ).Elif(self.mode.storage == 0,',
+      '                pads.r.eq(bar_r), pads.g.eq(bar_g), pads.b.eq(bar_b),',
+      '            ).Elif(self.mode.storage == 1,',
+      '                pads.r.eq(self.color.storage[11:16]),',
+      '                pads.g.eq(self.color.storage[5:11]),',
+      '                pads.b.eq(self.color.storage[0:5]),',
+      '            ).Elif(self.mode.storage == 2,',
+      '                If(is_checker, pads.r.eq(0x1F), pads.g.eq(0x3F), pads.b.eq(0x1F)).',
+      '                Else(pads.r.eq(0x04), pads.g.eq(0x08), pads.b.eq(0x0C)),',
+      '            ).Else(',
+      '                If(is_border, pads.r.eq(0x1F), pads.g.eq(0x00), pads.b.eq(0x00)).',
+      '                Elif(is_cross, pads.r.eq(0x00), pads.g.eq(0x3F), pads.b.eq(0x00)).',
+      '                Else(pads.r.eq(0x02), pads.g.eq(0x04), pads.b.eq(0x06)),',
+      '            ),',
+      '        ]',
+      '',
+    );
+  }
+
+  if (spiLcdConfigs.length > 0) {
+    pyLines.push(
+      'class _StudioSPILCD_ST7789(LiteXModule):',
+      '    """Self-contained 4-wire SPI ST7789V/VW display controller (Tang Nano 9K 8-pin FPC)."""',
+      '    def __init__(self, pads, sys_clk_freq, width=240, height=135, col_off=40, row_off=53,',
+      '                 madctl=0x70, inv_on=True, spi_clk_hz=27_000_000, mode_reset=0):',
+      '        self.mode      = CSRStorage(2,  reset=mode_reset, description="0=RGB Stripes, 1=Colorbars, 2=Solid, 3=Grid")',
+      '        self.color     = CSRStorage(16, reset=0x07E0,     description="RGB565 color for Solid Fill mode")',
+      '        self.init_done = CSRStatus(1,   description="1 after ST7789 init sequence completes")',
+      '        self.busy      = CSRStatus(1,   description="1 while SPI transfer is active")',
+      '',
+      '        clk_half = max(1, int(sys_clk_freq // max(1, spi_clk_hz * 2)))',
+      '        x0, x1 = col_off, col_off + width - 1',
+      '        y0, y1 = row_off, row_off + height - 1',
+      '        inv_cmd = 0x21 if inv_on else 0x20',
+      '        # (dc, byte) init table for ST7789V / ST7789VW RGB565 (after 10ms+120ms HW reset)',
+      '        init_seq = [',
+      '            (0, 0x11),  # SLPOUT (followed by 120ms wake delay below)',
+      '            (0, 0x3A), (1, 0x55),  # COLMOD = 16-bit RGB565',
+      '            (0, 0x36), (1, madctl),  # MADCTL orientation',
+      '            (0, inv_cmd),  # INVON (IPS) / INVOFF',
+      '            (0, 0x2A), (1, (x0 >> 8) & 0xFF), (1, x0 & 0xFF), (1, (x1 >> 8) & 0xFF), (1, x1 & 0xFF),',
+      '            (0, 0x2B), (1, (y0 >> 8) & 0xFF), (1, y0 & 0xFF), (1, (y1 >> 8) & 0xFF), (1, y1 & 0xFF),',
+      '            (0, 0x29),  # DISPON',
+      '            (0, 0x2C),  # RAMWR',
+      '        ]',
+      '        init_len = len(init_seq)',
+      '        dc_mem = Array(Signal(reset=d) for d, _ in init_seq)',
+      '        b_mem  = Array(Signal(8, reset=b) for _, b in init_seq)',
+      '',
+      '        cnt_1ms = max(1, int(sys_clk_freq // 1000))',
+      '        delay_cnt = Signal(max=cnt_1ms * 125)',
+      '        seq_idx = Signal(max=init_len + 1)',
+      '        px_x = Signal(max=width)',
+      '        px_y = Signal(max=height)',
+      '        hi_byte = Signal(reset=1)',
+      '        tx_shift = Signal(8)',
+      '        tx_bit = Signal(4)',
+      '        div_cnt = Signal(max=max(2, clk_half))',
+      '        sclk_r = Signal(reset=0)',
+      '        mosi_r = Signal(reset=0)',
+      '        dc_r   = Signal(reset=0)',
+      '        cs_r   = Signal(reset=1)',
+      '        rst_r  = Signal(reset=0)',
+      '        done_r = Signal(reset=0)',
+      '        busy_r = Signal(reset=1)',
+      '',
+      '        # Current pixel RGB565 test pattern generator',
+      '        cur_rgb = Signal(16)',
+      '        stripe_h = max(1, height // 3)',
+      '        bar_w = max(1, width // 8)',
+      '        self.comb += [',
+      '            If(self.mode.storage == 0,',
+      '                If(px_y < stripe_h, cur_rgb.eq(0x001F)).',
+      '                Elif(px_y < stripe_h * 2, cur_rgb.eq(0x07E0)).',
+      '                Else(cur_rgb.eq(0xF800)),',
+      '            ).Elif(self.mode.storage == 1,',
+      '                If(px_x < bar_w * 1, cur_rgb.eq(0xFFFF)).',
+      '                Elif(px_x < bar_w * 2, cur_rgb.eq(0xFFE0)).',
+      '                Elif(px_x < bar_w * 3, cur_rgb.eq(0x07FF)).',
+      '                Elif(px_x < bar_w * 4, cur_rgb.eq(0x07E0)).',
+      '                Elif(px_x < bar_w * 5, cur_rgb.eq(0xF81F)).',
+      '                Elif(px_x < bar_w * 6, cur_rgb.eq(0xF800)).',
+      '                Elif(px_x < bar_w * 7, cur_rgb.eq(0x001F)).',
+      '                Else(cur_rgb.eq(0x0000)),',
+      '            ).Elif(self.mode.storage == 2,',
+      '                cur_rgb.eq(self.color.storage),',
+      '            ).Else(',
+      '                If(px_x[4] ^ px_y[4], cur_rgb.eq(0xFFFF)).Else(cur_rgb.eq(0x1082)),',
+      '            ),',
+      '        ]',
+      '',
+      '        self.comb += [',
+      '            pads.clk.eq(sclk_r),',
+      '            pads.mosi.eq(mosi_r),',
+      '            pads.dc.eq(dc_r),',
+      '            pads.cs_n.eq(cs_r),',
+      '            pads.rst_n.eq(rst_r),',
+      '            self.init_done.status.eq(done_r),',
+      '            self.busy.status.eq(busy_r),',
+      '        ]',
+      '',
+      '        fsm = FSM(reset_state="RST_LOW")',
+      '        self.submodules += fsm',
+      '        fsm.act("RST_LOW",',
+      '            NextValue(rst_r, 0), NextValue(cs_r, 1), NextValue(sclk_r, 0), NextValue(busy_r, 1),',
+      '            If(delay_cnt >= cnt_1ms * 10,',
+      '                NextValue(delay_cnt, 0), NextValue(rst_r, 1), NextState("RST_WAIT"),',
+      '            ).Else(NextValue(delay_cnt, delay_cnt + 1)),',
+      '        )',
+      '        fsm.act("RST_WAIT",',
+      '            If(delay_cnt >= cnt_1ms * 120,',
+      '                NextValue(delay_cnt, 0), NextValue(seq_idx, 0), NextState("INIT_LOAD"),',
+      '            ).Else(NextValue(delay_cnt, delay_cnt + 1)),',
+      '        )',
+      '        fsm.act("SLPOUT_WAIT",',
+      '            If(delay_cnt >= cnt_1ms * 120,',
+      '                NextValue(delay_cnt, 0), NextState("INIT_LOAD"),',
+      '            ).Else(NextValue(delay_cnt, delay_cnt + 1)),',
+      '        )',
+      '        fsm.act("INIT_LOAD",',
+      '            If(seq_idx >= init_len,',
+      '                NextValue(done_r, 1), NextValue(px_x, 0), NextValue(px_y, 0),',
+      '                NextValue(hi_byte, 1), NextState("PIXEL_LOAD"),',
+      '            ).Else(',
+      '                NextValue(dc_r, dc_mem[seq_idx]),',
+      '                NextValue(tx_shift, b_mem[seq_idx]),',
+      '                NextValue(mosi_r, b_mem[seq_idx][7]),',
+      '                NextValue(tx_bit, 8),',
+      '                NextValue(cs_r, 0),',
+      '                NextValue(div_cnt, 0),',
+      '                NextState("SHIFT_INIT"),',
+      '            ),',
+      '        )',
+      '        fsm.act("SHIFT_INIT",',
+      '            If(div_cnt >= clk_half - 1,',
+      '                NextValue(div_cnt, 0),',
+      '                If(sclk_r == 0,',
+      '                    NextValue(sclk_r, 1),',
+      '                ).Else(',
+      '                    NextValue(sclk_r, 0),',
+      '                    NextValue(tx_shift, tx_shift << 1),',
+      '                    NextValue(mosi_r, tx_shift[6]),',
+      '                    NextValue(tx_bit, tx_bit - 1),',
+      '                    If(tx_bit == 1,',
+      '                        NextValue(seq_idx, seq_idx + 1),',
+      '                        If(seq_idx == 0,',
+      '                            NextValue(delay_cnt, 0), NextState("SLPOUT_WAIT"),',
+      '                        ).Else(',
+      '                            NextState("INIT_LOAD"),',
+      '                        ),',
+      '                    ),',
+      '                ),',
+      '            ).Else(NextValue(div_cnt, div_cnt + 1)),',
+      '        )',
+      '        fsm.act("PIXEL_LOAD",',
+      '            NextValue(dc_r, 1),',
+      '            NextValue(cs_r, 0),',
+      '            NextValue(tx_shift, Mux(hi_byte, cur_rgb[8:16], cur_rgb[0:8])),',
+      '            NextValue(mosi_r, Mux(hi_byte, cur_rgb[15], cur_rgb[7])),',
+      '            NextValue(tx_bit, 8),',
+      '            NextValue(div_cnt, 0),',
+      '            NextState("SHIFT_PIXEL"),',
+      '        )',
+      '        fsm.act("SHIFT_PIXEL",',
+      '            If(div_cnt >= clk_half - 1,',
+      '                NextValue(div_cnt, 0),',
+      '                If(sclk_r == 0,',
+      '                    NextValue(sclk_r, 1),',
+      '                ).Else(',
+      '                    NextValue(sclk_r, 0),',
+      '                    NextValue(tx_shift, tx_shift << 1),',
+      '                    NextValue(mosi_r, tx_shift[6]),',
+      '                    NextValue(tx_bit, tx_bit - 1),',
+      '                    If(tx_bit == 1,',
+      '                        If(hi_byte,',
+      '                            NextValue(hi_byte, 0),',
+      '                        ).Else(',
+      '                            NextValue(hi_byte, 1),',
+      '                            If(px_x >= width - 1,',
+      '                                NextValue(px_x, 0),',
+      '                                If(px_y >= height - 1, NextValue(px_y, 0)).Else(NextValue(px_y, px_y + 1)),',
+      '                            ).Else(NextValue(px_x, px_x + 1)),',
+      '                        ),',
+      '                        NextState("PIXEL_LOAD"),',
+      '                    ),',
+      '                ),',
+      '            ).Else(NextValue(div_cnt, div_cnt + 1)),',
+      '        )',
+      '',
+    );
+  }
+
+  // Emit custom CSR classes matching actual Register Width & Reset Value (deduplicated class names)
+  const usedCsrClassNames = new Set<string>();
+  const customCsrConfigs = csrBlocks.map((blk, idx) => {
+    const baseInst = sanitizeIdentifier(blk.instanceName, `csr_regs_${idx}`);
+    let uniqueInst = baseInst;
+    let suffix = 1;
+    while (usedCsrClassNames.has(uniqueInst.toLowerCase())) {
+      uniqueInst = `${baseInst}_${suffix}`;
+      suffix += 1;
+    }
+    usedCsrClassNames.add(uniqueInst.toLowerCase());
     const regWidth = Math.max(
       8,
       Math.min(64, parseFirstInt(blk.properties['Register Width'] ?? blk.properties['Width'], 32)),
     );
     const resetVal = sanitizeHexAddress(blk.properties['Reset Value'], '0x00000000');
-    const clsName = `CustomCSR_${inst}`;
+    const clsName = `CustomCSR_${uniqueInst}`;
     pyLines.push(`class ${clsName}(LiteXModule):`);
     pyLines.push('    def __init__(self):');
     if (blk.blockType === 'csr_storage') {
@@ -906,6 +1451,7 @@ export function generateSoCArtifacts(
       pyLines.push(`        self.status_in = CSRStatus(${regWidth}, description="Read-only Hardware Status Register")`);
     }
     pyLines.push('');
+    return { blk, inst: uniqueInst, clsName };
   });
 
   pyLines.push('class TangNano9KStudioSoC(SoCCore):');
@@ -964,32 +1510,41 @@ export function generateSoCArtifacts(
       realMap?.csrBases[cfg.inst.toLowerCase()] ??
       realMap?.csrBases['led_gpio'] ??
       sanitizeHexAddress(cfg.blk.properties['Base Address'], '0x82001800');
+    const padExpr = cfg.hasMixedVoltage
+      ? `Cat(*[platform.request("${cfg.resName}_" + str(_i)) for _i in range(${cfg.width})])`
+      : `platform.request("${cfg.resName}")`;
     pyLines.push('');
     pyLines.push(
-      `        # GPIOOut: ${cfg.inst} (width=${cfg.width}, ${cfg.isActiveLow ? 'active-low' : 'active-high'}) @ ${baseAddr}`,
+      `        # GPIOOut: ${cfg.inst} (width=${cfg.width}, ${cfg.isActiveLow ? 'active-low' : 'active-high'}${cfg.hasMixedVoltage ? ', mixed 1.8V/3.3V banks' : ''}) @ ${baseAddr}`,
     );
     if (cfg.isActiveLow) {
-      pyLines.push(`        ${cfg.inst.toLowerCase()}_pads = platform.request("${cfg.resName}")`);
+      pyLines.push(`        ${cfg.inst.toLowerCase()}_pads = ${padExpr}`);
       pyLines.push(`        ${cfg.inst.toLowerCase()}_sig  = Signal(${cfg.width})`);
       pyLines.push(`        self.${cfg.inst.toLowerCase()} = GPIOOut(pads=${cfg.inst.toLowerCase()}_sig)`);
       pyLines.push(`        self.comb += ${cfg.inst.toLowerCase()}_pads.eq(~${cfg.inst.toLowerCase()}_sig)`);
     } else {
-      pyLines.push(`        self.${cfg.inst.toLowerCase()} = GPIOOut(platform.request("${cfg.resName}"))`);
+      pyLines.push(`        self.${cfg.inst.toLowerCase()} = GPIOOut(${padExpr})`);
     }
   });
 
   gpioInConfigs.forEach((cfg) => {
     const baseAddr = resolveCsrAddr(cfg.inst, '0x82001000', cfg.blk.properties['Base Address']);
+    const padExpr = cfg.hasMixedVoltage
+      ? `Cat(*[platform.request("${cfg.resName}_" + str(_i)) for _i in range(${cfg.width})])`
+      : `platform.request("${cfg.resName}")`;
     pyLines.push('');
-    pyLines.push(`        # GPIOIn: ${cfg.inst} (width=${cfg.width}, pull=${cfg.pullMode}) @ ${baseAddr}`);
-    pyLines.push(`        self.${cfg.inst.toLowerCase()} = GPIOIn(platform.request("${cfg.resName}"))`);
+    pyLines.push(`        # GPIOIn: ${cfg.inst} (width=${cfg.width}, pull=${cfg.pullMode}${cfg.hasMixedVoltage ? ', mixed 1.8V/3.3V banks' : ''}) @ ${baseAddr}`);
+    pyLines.push(`        self.${cfg.inst.toLowerCase()} = GPIOIn(${padExpr})`);
   });
 
   gpioBidirConfigs.forEach((cfg) => {
     const baseAddr = resolveCsrAddr(cfg.inst, '0x82001400', cfg.blk.properties['Base Address']);
+    const padExpr = cfg.hasMixedVoltage
+      ? `Cat(*[platform.request("${cfg.resName}_" + str(_i)) for _i in range(${cfg.width})])`
+      : `platform.request("${cfg.resName}")`;
     pyLines.push('');
-    pyLines.push(`        # GPIOTristate: ${cfg.inst} (width=${cfg.width}, pins=${cfg.pkgs.join(',')}, pull=${cfg.pullMode}) @ ${baseAddr}`);
-    pyLines.push(`        self.${cfg.inst.toLowerCase()} = GPIOTristate(platform.request("${cfg.resName}"))`);
+    pyLines.push(`        # GPIOTristate: ${cfg.inst} (width=${cfg.width}, pins=${cfg.pkgs.join(',')}, pull=${cfg.pullMode}${cfg.hasMixedVoltage ? ', mixed 1.8V/3.3V banks' : ''}) @ ${baseAddr}`);
+    pyLines.push(`        self.${cfg.inst.toLowerCase()} = GPIOTristate(${padExpr})`);
   });
 
   pwmConfigs.forEach((cfg) => {
@@ -1049,6 +1604,36 @@ export function generateSoCArtifacts(
       pyLines.push(`        self.add_video_terminal(phy=self.videophy, timings="${hdmiTimings}", clock_domain="hdmi")`);
     }
   }
+
+  rgbLcdConfigs.forEach((cfg) => {
+    const baseAddr = resolveCsrAddr(cfg.inst, '0x82008C00', cfg.blk.properties['Base Address']);
+    const t = cfg.timings;
+    pyLines.push('');
+    if (hasHdmi) {
+      pyLines.push(`        # WARNING: RGB LCD shares pins P68–P75 with onboard HDMI on Tang Nano 9K!`);
+    }
+    if (sysClkMHz * 1_000_000 < t.pixClkHz) {
+      pyLines.push(`        # WARNING: Sys clock (${sysClkMHz} MHz) is lower than target RGB LCD pixel clock (${t.pixClkHz / 1_000_000} MHz); raise Sys Clock or select 480x272@60Hz.`);
+    }
+    pyLines.push(`        # RGB LCD 40-pin (RGB565): ${cfg.inst} (${t.label}, pix_clk=${t.pixClkHz} Hz, BL=P${cfg.pins.bl}) @ ${baseAddr}`);
+    pyLines.push(`        self.${cfg.inst.toLowerCase()} = _StudioRGBLCD40Pin(`);
+    pyLines.push(`            platform.request("${cfg.resName}"), sys_clk_freq,`);
+    pyLines.push(`            h_active=${t.hActive}, h_fp=${t.hFp}, h_sync=${t.hSync}, h_bp=${t.hBp},`);
+    pyLines.push(`            v_active=${t.vActive}, v_fp=${t.vFp}, v_sync=${t.vSync}, v_bp=${t.vBp},`);
+    pyLines.push(`            pix_clk_hz=${t.pixClkHz}, mode_reset=${cfg.modeReset}, bl_reset=${cfg.blReset}, active_low_sync=${cfg.activeLowSync ? 'True' : 'False'},`);
+    pyLines.push(`        )`);
+  });
+
+  spiLcdConfigs.forEach((cfg) => {
+    const baseAddr = resolveCsrAddr(cfg.inst, '0x82009000', cfg.blk.properties['Base Address']);
+    pyLines.push('');
+    pyLines.push(`        # SPI LCD 1.14" ST7789 (8-pin FPC): ${cfg.inst} (${cfg.width}x${cfg.height}, CLK=P${cfg.pins.clk}, DIN=P${cfg.pins.mosi}, RS=P${cfg.pins.dc}, CS=P${cfg.pins.cs_n}, RST=P${cfg.pins.rst_n}) @ ${baseAddr}`);
+    pyLines.push(`        self.${cfg.inst.toLowerCase()} = _StudioSPILCD_ST7789(`);
+    pyLines.push(`            platform.request("${cfg.resName}"), sys_clk_freq,`);
+    pyLines.push(`            width=${cfg.width}, height=${cfg.height}, col_off=${cfg.colOff}, row_off=${cfg.rowOff},`);
+    pyLines.push(`            madctl=0x${cfg.madctl.toString(16).toUpperCase()}, inv_on=${cfg.invOn ? 'True' : 'False'}, spi_clk_hz=${cfg.spiMhz}_000_000, mode_reset=${cfg.modeReset},`);
+    pyLines.push(`        )`);
+  });
 
   uartAuxConfigs.forEach((cfg) => {
     const low = cfg.inst.toLowerCase();
@@ -1140,12 +1725,11 @@ export function generateSoCArtifacts(
     pyLines.push(`        self.${cfg.inst.toLowerCase()} = PWM(platform.request("${cfg.resName}"), default_enable=1, default_width=${width}, default_period=${period})`);
   });
 
-  csrBlocks.forEach((blk, idx) => {
-    const inst = sanitizeIdentifier(blk.instanceName, `csr_regs_${idx}`);
+  customCsrConfigs.forEach(({ blk, inst, clsName }) => {
     const baseAddr = resolveCsrAddr(inst, '0x82004000', blk.properties['Base Address']);
     pyLines.push('');
     pyLines.push(`        # Custom CSR: ${inst} @ ${baseAddr}`);
-    pyLines.push(`        self.${inst.toLowerCase()} = CustomCSR_${inst}()`);
+    pyLines.push(`        self.${inst.toLowerCase()} = ${clsName}()`);
   });
 
   eventConfigs.forEach((cfg) => {
@@ -1169,9 +1753,12 @@ export function generateSoCArtifacts(
   pmodConfigs.forEach((cfg) => {
     const baseAddr = resolveCsrAddr(cfg.inst, '0x82007000', cfg.blk.properties['Base Address']);
     const ctor = cfg.dir === 'out' ? 'GPIOOut' : cfg.dir === 'in' ? 'GPIOIn' : 'GPIOTristate';
+    const padExpr = cfg.hasMixedVoltage
+      ? `Cat(*[platform.request("${cfg.resName}_" + str(_i)) for _i in range(${cfg.width})])`
+      : `platform.request("${cfg.resName}")`;
     pyLines.push('');
-    pyLines.push(`        # PMOD Header: ${cfg.inst} (${cfg.width}-pin ${cfg.dir}, pins=${cfg.pkgs.join(',')}) @ ${baseAddr}`);
-    pyLines.push(`        self.${cfg.inst.toLowerCase()} = ${ctor}(platform.request("${cfg.resName}"))`);
+    pyLines.push(`        # PMOD Header: ${cfg.inst} (${cfg.width}-pin ${cfg.dir}, pins=${cfg.pkgs.join(',')}${cfg.hasMixedVoltage ? ', mixed 1.8V/3.3V banks' : ''}) @ ${baseAddr}`);
+    pyLines.push(`        self.${cfg.inst.toLowerCase()} = ${ctor}(${padExpr})`);
   });
 
   uartBridgeConfigs.forEach((cfg) => {
@@ -1285,22 +1872,41 @@ export function generateSoCArtifacts(
   const cstLines: string[] = [
     `// Gowin Physical Pin Constraints (.cst) — ${safeSlug}`,
     '// Device: GW1NR-LV9QN88PC6/I5 (Sipeed Tang Nano 9K)',
+    '// Bank Voltages: Bank 1 & 2 = 3.3V (LVCMOS33; P68-77 die B0), Bank 3 (3,4,10,11,13-16,79-86) = 1.8V (LVCMOS18)',
     '',
-    'IO_LOC "clk27" 52;',
+    ...(pinConflictMessages.length > 0
+      ? [
+          '// WARNING: Physical pin conflicts detected — resolve before synthesis:',
+          ...pinConflictMessages.map((msg) => `//   - ${msg}`),
+          '',
+        ]
+      : []),
+    'IO_LOC "clk27" 52; // Bank 1 · 3.3V',
     'IO_PORT "clk27" IO_TYPE=LVCMOS33 PULL_MODE=UP;',
-    'IO_LOC "user_btn0" 3;',
-    'IO_PORT "user_btn0" IO_TYPE=LVCMOS18 PULL_MODE=UP;',
+    ...(crgResetSource.includes('POR')
+      ? ['// CRG reset uses internal POR (no external button constraint required)']
+      : crgResetSource.includes('S2')
+        ? [
+            'IO_LOC "user_btn1" 4; // S2 · Bank 3 · 1.8V',
+            'IO_PORT "user_btn1" IO_TYPE=LVCMOS18 PULL_MODE=UP;',
+          ]
+        : [
+            'IO_LOC "user_btn0" 3; // S1 · Bank 3 · 1.8V',
+            'IO_PORT "user_btn0" IO_TYPE=LVCMOS18 PULL_MODE=UP;',
+          ]),
     '',
   ];
   for (const pin of effectiveCstPins) {
     const label = sanitizeIdentifier(pin.pinLabel, 'pin_io');
     const pkg = sanitizePinNumber(pin.packagePin);
-    const std = pin.ioStandard === 'LVCMOS18' ? 'LVCMOS18' : 'LVCMOS33';
+    const bankInfo = getTangNano9kBankInfo(pkg);
+    const std = bankInfo.ioStandard;
+    const conflictNote = (pinUsageByPkg.get(pkg)?.length ?? 0) > 1 ? ' // CONFLICT' : '';
     if (nativeOnboardBlockIds.has(pin.blockId)) {
-      cstLines.push(`// Onboard native resource (defined in sipeed_tang_nano_9k.py): ${label} -> P${pkg} (${pin.signalName})`);
+      cstLines.push(`// Onboard native resource (defined in sipeed_tang_nano_9k.py): ${label} -> P${pkg} (${pin.signalName}, Bank ${bankInfo.bank} · ${bankInfo.voltage})${conflictNote}`);
       continue;
     }
-    cstLines.push(`IO_LOC "${label}" ${pkg}; // ${pin.gpioName} -> ${pin.signalName}`);
+    cstLines.push(`IO_LOC "${label}" ${pkg}; // ${pin.gpioName} -> ${pin.signalName} (Bank ${bankInfo.bank} · ${bankInfo.voltage})${conflictNote}`);
     cstLines.push(`IO_PORT "${label}" IO_TYPE=${std} PULL_MODE=NONE;`);
   }
 
@@ -1416,6 +2022,20 @@ export function generateSoCArtifacts(
       servo: servoConfigs.map((c) => ({ name: c.inst, pin: c.pkg, frame_hz: c.frameHz })),
       spi_sdcard: hasSdcard ? { onboard_pins: ['36', '37', '38', '39'] } : null,
       hdmi_video: hasHdmi ? { mode: hdmiMode, timings: hdmiTimings, onboard_pins: ['68', '69', '70', '71', '72', '73', '74', '75'] } : null,
+      rgb_lcd_40pin: rgbLcdConfigs.map((c) => ({
+        name: c.inst,
+        timings: c.timings.label,
+        pixel_clk_hz: c.timings.pixClkHz,
+        format: 'RGB565',
+        pins: c.pins,
+      })),
+      spi_lcd_st7789: spiLcdConfigs.map((c) => ({
+        name: c.inst,
+        driver: 'ST7789V/VW',
+        resolution: `${c.width}x${c.height}`,
+        spi_clk_mhz: c.spiMhz,
+        pins: c.pins,
+      })),
       uart_aux: uartAuxConfigs.map((c) => ({ name: c.inst, baudrate: c.baud, pins: c.pins })),
       spi_slave: spiSlaveConfigs.map((c) => ({ name: c.inst, data_width: c.dataW })),
       i2c_slave: i2cSlaveConfigs.map((c) => ({ name: c.inst, slave_addr: c.slaveAddr })),

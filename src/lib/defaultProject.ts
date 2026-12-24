@@ -564,6 +564,64 @@ export const BLOCK_CATALOG: LibraryCatalogItem[] = [
     ],
   },
   {
+    blockType: 'rgb_lcd_40pin',
+    category: 'peripheral',
+    headerColor: 'green',
+    label: 'RGB LCD 40-pin (480×272)',
+    defaultInstancePrefix: 'lcd_rgb',
+    description: '4.3" TN 40-pin FPC RGB565 TFT display on Tang Nano 9K native LCD header (P33–P86). Shares P68–P75 with HDMI.',
+    subtitle: '4.3" TN · RGB565',
+    defaultWidth: 184,
+    defaultHeight: 168,
+    defaultProperties: {
+      'Instance Name': 'lcd_rgb_0',
+      'Base Address': '0x82008C00',
+      'Timings': '480x272@60Hz (4.3" TN)',
+      'Mode': 'Colorbars',
+      'Color Format': 'RGB565 (16-bit)',
+      'Backlight': 'On (P86 High)',
+      'Sync Polarity': 'Active Low',
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'clk', name: 'clk', side: 'right', kind: 'io' },
+      { id: 'de', name: 'de', side: 'right', kind: 'io' },
+      { id: 'hsync', name: 'hsync', side: 'right', kind: 'io' },
+      { id: 'vsync', name: 'vsync', side: 'right', kind: 'io' },
+      { id: 'rgb_bus', name: 'rgb565[15:0]', side: 'right', kind: 'io' },
+      { id: 'bl', name: 'bl', side: 'right', kind: 'io' },
+    ],
+  },
+  {
+    blockType: 'spi_lcd_st7789',
+    category: 'peripheral',
+    headerColor: 'green',
+    label: 'SPI LCD 1.14" (ST7789)',
+    defaultInstancePrefix: 'spi_lcd',
+    description: '1.14" IPS 135×240 RGB565 TFT display on Tang Nano 9K 8-pin FPC connector (ST7789V/VW: CLK=P76, DIN=P77, RS=P49, CS=P48, RST=P47).',
+    subtitle: 'ST7789 · 135×240 IPS',
+    defaultWidth: 184,
+    defaultHeight: 158,
+    defaultProperties: {
+      'Instance Name': 'spi_lcd_0',
+      'Base Address': '0x82009000',
+      'Driver IC': 'ST7789V / ST7789VW',
+      'Resolution': '135x240 (1.14" IPS)',
+      'SPI Clock (MHz)': 27,
+      'Mode': 'RGB Stripes',
+      'Rotation': 'Landscape (240×135)',
+      'Color Inversion': 'On (IPS Standard)',
+    },
+    defaultPorts: [
+      { id: 'wb_slave', name: 'wb_slave', side: 'left', kind: 'wishbone_slave' },
+      { id: 'sclk', name: 'sclk', side: 'right', kind: 'io' },
+      { id: 'mosi', name: 'mosi', side: 'right', kind: 'io' },
+      { id: 'dc', name: 'dc (rs)', side: 'right', kind: 'io' },
+      { id: 'cs_n', name: 'cs_n', side: 'right', kind: 'io' },
+      { id: 'rst_n', name: 'rst_n', side: 'right', kind: 'io' },
+    ],
+  },
+  {
     blockType: 'uart_aux',
     category: 'peripheral',
     headerColor: 'green',
@@ -1480,6 +1538,16 @@ export function estimateResources(blocks: SchematicBlock[]): {
         flashBytes += 28_672;
         sramBytes += 4_096;
         luts += 1_150;
+        break;
+      case 'rgb_lcd_40pin':
+        flashBytes += 12_288;
+        sramBytes += 512;
+        luts += 380;
+        break;
+      case 'spi_lcd_st7789':
+        flashBytes += 10_240;
+        sramBytes += 512;
+        luts += 340;
         break;
       case 'jtagbone':
         flashBytes += 8_192;

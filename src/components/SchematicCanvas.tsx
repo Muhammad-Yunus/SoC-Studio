@@ -100,8 +100,104 @@ const CANVAS_HEIGHT = 640;
 const PIN_TAG_WIDTH = 86;
 const PIN_OFFSETS_STORAGE_KEY = 'soc_studio_pin_offsets_v1';
 
-function getPinTagWidth(pin: PinMapping): number {
-  return Math.max(PIN_TAG_WIDTH, Math.round(pin.pinLabel.length * 5.8 + 14));
+function getPinTagWidth(pinOrLabel: PinMapping | string): number {
+  const len = typeof pinOrLabel === 'string' ? pinOrLabel.length : pinOrLabel.pinLabel.length;
+  return Math.max(PIN_TAG_WIDTH, Math.round(len * 5.8 + 14));
+}
+
+interface RenderablePinItem {
+  key: string;
+  primaryPin: PinMapping;
+  groupPinIds: string[];
+  displayLabel: string;
+  displaySubLabel: string;
+  matchedPort: SchematicBlock['ports'][number] | undefined;
+  isBus: boolean;
+  busWidth?: number;
+  tooltip?: string;
+}
+
+function isRgb565DataSignal(sig: string): boolean {
+  return /^[rgb][0-7]$/i.test(sig);
+}
+
+function buildRenderablePinItems(block: SchematicBlock, blockPins: PinMapping[]): RenderablePinItem[] {
+  const matchPort = (pin: PinMapping) => {
+    const sig = pin.signalName;
+    if (isRgb565DataSignal(sig)) {
+      return (
+        block.ports.find((pt) => pt.id === 'rgb_bus' || pt.name.toLowerCase().includes('rgb')) ??
+        block.ports.find((pt) => pt.kind === 'io')
+      );
+    }
+    return (
+      block.ports.find(
+        (pt) =>
+          pt.id === sig ||
+          pt.name === sig ||
+          pt.pinRef === pin.pinLabel ||
+          pt.id === sig.replace(/_n$/, '_p'),
+      ) ?? block.ports.find((pt) => pt.kind === 'io')
+    );
+  };
+
+  if (block.blockType !== 'rgb_lcd_40pin') {
+    return blockPins.map((pin) => ({
+      key: pin.id,
+      primaryPin: pin,
+      groupPinIds: [pin.id],
+      displayLabel: pin.pinLabel,
+      displaySubLabel: `[${pin.gpioName}]`,
+      matchedPort: matchPort(pin),
+      isBus: false,
+    }));
+  }
+
+  // Group all 16 RGB565 data pins into one clean bus item anchored to rgb565[15:0]
+  const ctrlPins = blockPins.filter((p) => !isRgb565DataSignal(p.signalName));
+  const rgbPins = blockPins.filter((p) => isRgb565DataSignal(p.signalName));
+  const items: RenderablePinItem[] = ctrlPins.map((pin) => ({
+    key: pin.id,
+    primaryPin: pin,
+    groupPinIds: [pin.id],
+    displayLabel: pin.pinLabel,
+    displaySubLabel: `[${pin.gpioName}]`,
+    matchedPort: matchPort(pin),
+    isBus: false,
+  }));
+
+  if (rgbPins.length > 0) {
+    const inst = (block.instanceName || 'lcd_rgb').trim().replace(/[^a-zA-Z0-9_]/g, '_');
+    const pinNums = rgbPins
+      .map((p) => Number(String(p.packagePin).replace(/[^0-9]/g, '')))
+      .filter((n) => Number.isFinite(n) && n > 0)
+      .sort((a, b) => a - b);
+    const rangeStr = pinNums.length > 0 ? `P${pinNums[0]}–P${pinNums[pinNums.length - 1]}` : `${rgbPins.length} pins`;
+    const rList = rgbPins.filter((p) => p.signalName.startsWith('r')).map((p) => `${p.signalName.toUpperCase()}=P${p.packagePin.replace(/[^0-9]/g, '')}`).join(', ');
+    const gList = rgbPins.filter((p) => p.signalName.startsWith('g')).map((p) => `${p.signalName.toUpperCase()}=P${p.packagePin.replace(/[^0-9]/g, '')}`).join(', ');
+    const bList = rgbPins.filter((p) => p.signalName.startsWith('b')).map((p) => `${p.signalName.toUpperCase()}=P${p.packagePin.replace(/[^0-9]/g, '')}`).join(', ');
+    items.push({
+      key: `${block.id}_rgb565_bus`,
+      primaryPin: rgbPins[0],
+      groupPinIds: rgbPins.map((p) => p.id),
+      displayLabel: `Pin_${inst}_RGB565`,
+      displaySubLabel: `[16b: ${rangeStr}]`,
+      matchedPort:
+        block.ports.find((pt) => pt.id === 'rgb_bus' || pt.name.toLowerCase().includes('rgb')) ??
+        block.ports.find((pt) => pt.kind === 'io'),
+      isBus: true,
+      busWidth: rgbPins.length,
+      tooltip: `RGB565 Bus (${rgbPins.length} pins)\n${rList}\n${gList}\n${bList}`,
+    });
+  }
+
+  // Order tags in reverse port order (lowest port -> highest tag, innermost lane) for zero wire crossings
+  const rightPortIndex = (item: RenderablePinItem) => {
+    const idx = block.ports.findIndex((pt) => pt.id === item.matchedPort?.id);
+    return idx === -1 ? 99 : idx;
+  };
+  items.sort((a, b) => rightPortIndex(b) - rightPortIndex(a));
+  return items;
 }
 
 // Smooth rounded SVG path generator for orthogonal wires & Wishbone bus elbows
@@ -316,10 +412,11 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     let maxY = Math.max(...blocks.map((b) => b.y + getEffectiveBlockHeight(b) + 28));
     for (const b of blocks) {
       const bPins = pinMappings.filter((p) => p.blockId === b.id);
-      bPins.forEach((p, idx) => {
-        const anchor = getPinAnchor(b, idx, p.id);
+      const items = buildRenderablePinItems(b, bPins);
+      items.forEach((item, idx) => {
+        const anchor = getPinAnchor(b, idx, item.primaryPin.id);
         minX = Math.min(minX, anchor.x - 12);
-        maxX = Math.max(maxX, anchor.x + getPinTagWidth(p) + 16);
+        maxX = Math.max(maxX, anchor.x + getPinTagWidth(item.displayLabel) + 16);
         maxY = Math.max(maxY, anchor.y + 24);
       });
     }
@@ -668,31 +765,38 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     const blockPins = pinMappings.filter((p) => p.blockId === block.id);
     if (blockPins.length === 0) return null;
 
-    return blockPins.map((pin, idx) => {
-      const matchedPort =
-        block.ports.find((pt) => pt.name === pin.signalName || pt.pinRef === pin.pinLabel) ??
-        block.ports.find((pt) => pt.kind === 'io');
+    const items = buildRenderablePinItems(block, blockPins);
+    const metaList = items.map((item, idx) => {
+      const pin = item.primaryPin;
+      const matchedPort = item.matchedPort;
       const portPos = matchedPort
         ? getPortPosition(block, matchedPort.id)
         : { x: block.x + block.width, y: block.y + getEffectiveBlockHeight(block) - 22 };
-
       const anchor = getPinAnchor(block, idx, pin.id);
+      const tagWidth = Math.max(
+        getPinTagWidth(item.displayLabel),
+        Math.round(item.displaySubLabel.length * 5.3 + 16),
+      );
+      const tagLeftEdge = anchor.x;
+      const tagRightEdge = anchor.x + tagWidth;
+      const connectLeftSide = tagLeftEdge >= portPos.x + 12;
+      return { item, idx, pin, portPos, anchor, tagWidth, tagLeftEdge, tagRightEdge, connectLeftSide };
+    });
+    const maxRightCorridorX = metaList
+      .filter((m) => !m.connectLeftSide)
+      .reduce((acc, m) => Math.max(acc, m.portPos.x, m.tagRightEdge), block.x + block.width);
+
+    return metaList.map(({ item, idx, pin, portPos, anchor, tagWidth, tagLeftEdge, tagRightEdge, connectLeftSide }) => {
       const tagX = anchor.x;
       const tagY = anchor.y;
-      const isHighlighted = highlightedPinId === pin.id;
+      const isHighlighted = highlightedPinId !== null && item.groupPinIds.includes(highlightedPinId);
       const isDraggingThis = draggingPin?.pinId === pin.id;
-
-      // Determine whether tag sits to the right of the port or beneath/left of it for cleanest routing
-      const tagWidth = getPinTagWidth(pin);
-      const tagLeftEdge = tagX;
-      const tagRightEdge = tagX + tagWidth;
-      const connectLeftSide = tagLeftEdge >= portPos.x + 12;
 
       let wirePts: Point[];
       let tipPoints: string;
       let tipAttachX: number;
       if (connectLeftSide) {
-        const elbowX = portPos.x + 10 + idx * 5;
+        const elbowX = portPos.x + 10 + idx * 6;
         wirePts = [
           { x: portPos.x, y: portPos.y },
           { x: elbowX, y: portPos.y },
@@ -702,7 +806,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
         tipAttachX = tagLeftEdge;
         tipPoints = `${tagLeftEdge - 7},${tagY - 3.5} ${tagLeftEdge},${tagY} ${tagLeftEdge - 7},${tagY + 3.5}`;
       } else {
-        const outX = Math.max(portPos.x, tagRightEdge) + 10 + idx * 6;
+        const outX = maxRightCorridorX + 12 + idx * 7;
         wirePts = [
           { x: portPos.x, y: portPos.y },
           { x: outX, y: portPos.y },
@@ -714,28 +818,58 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
       }
 
       const pathD = buildRoundedPath(wirePts, 6);
-      const wireStroke = isHighlighted || isDraggingThis ? '#CE3B34' : '#64748B';
+      const wireStroke = isHighlighted || isDraggingThis ? '#CE3B34' : item.isBus ? '#334155' : '#64748B';
+      const strokeW = item.isBus
+        ? isHighlighted || isDraggingThis
+          ? 2.8
+          : 2.2
+        : isHighlighted || isDraggingThis
+          ? 1.65
+          : 1.15;
 
       return (
-        <g key={pin.id}>
-          {/* Smooth rounded gray pin wire */}
+        <g key={item.key}>
+          {item.tooltip && <title>{item.tooltip}</title>}
+          {/* Smooth rounded gray pin wire (thick bus wire for grouped RGB565[15:0]) */}
           <path
             d={pathD}
             fill="none"
             stroke={wireStroke}
-            strokeWidth={isHighlighted || isDraggingThis ? 1.65 : 1.15}
+            strokeWidth={strokeW}
             strokeLinejoin="round"
             strokeLinecap="round"
             className="pointer-events-none"
           />
+          {/* Standard EDA diagonal bus slash + width indicator */}
+          {item.isBus && item.busWidth && (
+            <g className="pointer-events-none">
+              <line
+                x1={portPos.x + 7}
+                y1={portPos.y + 4}
+                x2={portPos.x + 12}
+                y2={portPos.y - 4}
+                stroke={wireStroke}
+                strokeWidth="1.25"
+              />
+              <text
+                x={portPos.x + 9.5}
+                y={portPos.y - 5.5}
+                textAnchor="middle"
+                className="text-[7.5px] font-semibold font-mono-tech select-none"
+                fill={wireStroke}
+              >
+                {item.busWidth}
+              </text>
+            </g>
+          )}
           {/* Small port circle anchor */}
           <circle
             cx={portPos.x}
             cy={portPos.y}
-            r="2.4"
+            r={item.isBus ? 2.8 : 2.4}
             fill="#FFFFFF"
             stroke={wireStroke}
-            strokeWidth="1.15"
+            strokeWidth={item.isBus ? 1.5 : 1.15}
             className="pointer-events-none"
           />
           {/* Hollow directional pin flag */}
@@ -743,7 +877,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
             points={tipPoints}
             fill={isHighlighted || isDraggingThis ? '#CE3B34' : '#FFFFFF'}
             stroke={wireStroke}
-            strokeWidth="1.15"
+            strokeWidth={item.isBus ? 1.35 : 1.15}
             strokeLinejoin="round"
             className="pointer-events-none"
           />
@@ -764,13 +898,14 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
             }}
             className={isDraggingThis ? 'cursor-grabbing group' : 'cursor-grab group'}
           >
+            {item.tooltip && <title>{item.tooltip}</title>}
             <rect
               x={tagX}
               y={tagY - 12}
               width={tagWidth}
               height={25}
               rx={4}
-              fill={isHighlighted || isDraggingThis ? '#FEF2F2' : 'rgba(255,255,255,0.88)'}
+              fill={isHighlighted || isDraggingThis ? '#FEF2F2' : 'rgba(255,255,255,0.92)'}
               stroke={isHighlighted || isDraggingThis ? '#F5C2C2' : 'transparent'}
               strokeWidth={1}
               className="group-hover:stroke-[#CBD5E1] transition-colors"
@@ -782,7 +917,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
               className="text-[9.5px] font-semibold fill-slate-800 select-none"
               style={{ fontFamily: 'var(--font-sans)' }}
             >
-              {pin.pinLabel}
+              {item.displayLabel}
             </text>
             <text
               x={connectLeftSide ? tipAttachX + 5 : tagX + tagWidth - 5}
@@ -790,7 +925,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
               textAnchor={connectLeftSide ? 'start' : 'end'}
               className="text-[8.5px] fill-slate-500 font-mono-tech select-none"
             >
-              [{pin.gpioName}]
+              {item.displaySubLabel}
             </text>
           </g>
         </g>

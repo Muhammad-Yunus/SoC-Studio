@@ -28,6 +28,8 @@ export type BlockType =
   | 'i2c_slave'
   | 'i2s_audio'
   | 'hdmi_video'
+  | 'rgb_lcd_40pin'
+  | 'spi_lcd_st7789'
   | 'ws2812'
   | 'rgb_led'
   | 'encoder'

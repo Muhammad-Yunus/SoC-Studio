@@ -32,7 +32,9 @@ import {
   RotateCw,
   Search,
   ShieldAlert,
+  Smartphone,
   Sparkles,
+  Tablet,
   Tag,
   Timer,
   Volume2,
@@ -95,6 +97,10 @@ export function renderCatalogIcon(blockType: BlockType, className = 'w-3.5 h-3.5
       return <Music className={`${className} text-[#059669]`} />;
     case 'hdmi_video':
       return <Monitor className={`${className} text-[#059669]`} />;
+    case 'rgb_lcd_40pin':
+      return <Tablet className={`${className} text-[#059669]`} />;
+    case 'spi_lcd_st7789':
+      return <Smartphone className={`${className} text-[#059669]`} />;
     case 'ws2812':
       return <Sparkles className={`${className} text-[#059669]`} />;
     case 'rgb_led':

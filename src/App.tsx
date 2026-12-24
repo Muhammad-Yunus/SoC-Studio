@@ -1057,37 +1057,22 @@ export default function App() {
           : pt,
       );
 
-      // Sync real Tang Nano 9K LED pin mappings (Pin_LED_0 .. Pin_LED_{width-1})
+      // Preserve existing user pin assignments and allocate only missing slots without ID/pin collisions
       setPinMappings((prev) => {
         const otherPins = prev.filter((p) => p.blockId !== blockId);
         const existingForBlock = prev
           .filter((p) => p.blockId === blockId)
           .sort((a, b) => a.id.localeCompare(b.id));
+        const updatedBlk: SchematicBlock = { ...targetBlock, properties: nextProps, ports: nextPorts };
+        const allocated = allocatePinsForBlock(updatedBlk, [...otherPins, ...existingForBlock], activeProject.id);
         const nextForBlock: PinMapping[] = [];
         for (let i = 0; i < width; i++) {
           const prevPin = existingForBlock[i];
           if (prevPin) {
-            nextForBlock.push({
-              ...prevPin,
-              signalName: `out[${i}]`,
-              pinLabel: `Pin_LED_${i}`,
-            });
+            nextForBlock.push({ ...prevPin, signalName: `out[${i}]` });
           } else {
-            const spec = TANG_NANO_9K_LED_POOL[i] ?? { pin: String(26 + i), ioStandard: 'LVCMOS33' as const };
-            nextForBlock.push({
-              id: `pin_led_${i}`,
-              projectId: activeProject.id,
-              blockId,
-              signalName: `out[${i}]`,
-              pinLabel: `Pin_LED_${i}`,
-              gpioName: `GPIO${spec.pin}`,
-              packagePin: `P${spec.pin}`,
-              ioStandard: spec.ioStandard,
-              direction: 'out',
-              side: 'right',
-              boardY: Math.min(86, 36 + i * 10),
-              iconKind: 'led',
-            });
+            const allocPin = allocated[i] ?? allocated[allocated.length - 1];
+            if (allocPin) nextForBlock.push({ ...allocPin, signalName: `out[${i}]` });
           }
         }
         return [...otherPins, ...nextForBlock];
@@ -1105,30 +1090,16 @@ export default function App() {
         const existingForBlock = prev
           .filter((p) => p.blockId === blockId)
           .sort((a, b) => a.id.localeCompare(b.id));
+        const updatedBlk: SchematicBlock = { ...targetBlock, properties: nextProps, ports: nextPorts };
+        const allocated = allocatePinsForBlock(updatedBlk, [...otherPins, ...existingForBlock], activeProject.id);
         const nextForBlock: PinMapping[] = [];
         for (let i = 0; i < width; i++) {
           const prevPin = existingForBlock[i];
           if (prevPin) {
-            nextForBlock.push({
-              ...prevPin,
-              signalName: `in[${i}]`,
-            });
+            nextForBlock.push({ ...prevPin, signalName: `in[${i}]` });
           } else {
-            const spec = TANG_NANO_9K_BTN_POOL[i] ?? { pin: String(28 + i), ioStandard: 'LVCMOS33' as const };
-            nextForBlock.push({
-              id: `pin_${blockId}_in_${i}`,
-              projectId: activeProject.id,
-              blockId,
-              signalName: `in[${i}]`,
-              pinLabel: `Pin_IN_${i}`,
-              gpioName: `GPIO${spec.pin}`,
-              packagePin: `P${spec.pin}`,
-              ioStandard: spec.ioStandard,
-              direction: 'in',
-              side: 'left',
-              boardY: Math.min(86, 52 + i * 10),
-              iconKind: 'gpio',
-            });
+            const allocPin = allocated[i] ?? allocated[allocated.length - 1];
+            if (allocPin) nextForBlock.push({ ...allocPin, signalName: `in[${i}]` });
           }
         }
         return [...otherPins, ...nextForBlock];
@@ -1235,12 +1206,9 @@ export default function App() {
       (key === 'Package Pin' || key === 'IO Standard' || key === 'Instance Name')
     ) {
       const digits = String(nextProps['Package Pin'] ?? '14').replace(/[^0-9]/g, '') || '14';
-      if (key === 'Package Pin') {
-        nextProps['IO Standard'] = TANG_NANO_9K_LVCMOS18_PINS.has(digits)
-          ? 'LVCMOS18'
-          : 'LVCMOS33';
-      }
-      const ioStd = nextProps['IO Standard'] === 'LVCMOS18' ? 'LVCMOS18' : 'LVCMOS33';
+      const bankStd = TANG_NANO_9K_LVCMOS18_PINS.has(digits) ? 'LVCMOS18' : 'LVCMOS33';
+      nextProps['IO Standard'] = bankStd;
+      const ioStd = bankStd;
       const inst = String(nextProps['Instance Name'] ?? targetBlock.instanceName);
       setPinMappings((prev) => {
         const exists = prev.some((p) => p.blockId === blockId);

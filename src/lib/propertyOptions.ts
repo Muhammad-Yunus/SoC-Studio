@@ -11,88 +11,148 @@ export interface PropertySelectSchema {
   normalize?: (raw: string | number | boolean) => string;
 }
 
+export interface TangNano9kBankInfo {
+  /** Sipeed Tang Nano 9K Pin Definition diagram bank (1=3.3V green, 2=3.3V cyan, 3=1.8V amber/white) */
+  bank: 1 | 2 | 3;
+  /** Physical GW1NR-LV9QN88 silicon die bank (68-77 sit on die Bank 0, tied to 3.3V rail like Bank 1) */
+  siliconBank: 0 | 1 | 2 | 3;
+  voltage: '1.8V' | '3.3V';
+  ioStandard: 'LVCMOS18' | 'LVCMOS33';
+}
+
+const BANK0_3V3_PINS = new Set(['68', '69', '70', '71', '72', '73', '74', '75', '76', '77']);
+const BANK1_3V3_PINS = new Set(['47', '48', '49', '51', '52', '53', '54', '55', '56', '57', '59', '60', '61', '62', '63']);
+const BANK2_3V3_PINS = new Set([
+  '17', '18',
+  '25', '26', '27', '28', '29', '30', '31', '32',
+  '33', '34', '35', '36', '37', '38', '39', '40',
+  '41', '42',
+]);
+const BANK3_1V8_PINS = new Set([
+  '3', '4',
+  '10', '11', '13', '14', '15', '16',
+  '79', '80', '81', '82', '83', '84', '85', '86',
+]);
+
+/**
+ * Authoritative Sipeed Tang Nano 9K (GW1NR-LV9QN88PC6/I5) I/O bank voltage map:
+ * - Bank 1 (3.3V, green on Sipeed diagram): IOR 47-49, 51, clk27 (52), 53-57, SPI Flash (59-62), RGB_INIT (63),
+ *   plus IOT 68-77 (physical silicon die Bank 0, VCCIO0 = 3.3V — grouped as Bank 1 by Sipeed).
+ * - Bank 2 (3.3V, cyan on Sipeed diagram): BL702 UART TX/RX (17-18), Header / MicroSD / RGB sync & B6-B7 (25-42).
+ * - Bank 3 (1.8V, VCCIO3 = 1.8V): S1/S2 (3-4), LED0-5 (10,11,13-16), Upper right header / RGB_BL (79-86).
+ */
+export const TANG_NANO_9K_LVCMOS18_PINS = BANK3_1V8_PINS;
+
+export function getTangNano9kBankInfo(pin: string | number): TangNano9kBankInfo {
+  const digits = String(pin).replace(/[^0-9]/g, '');
+  if (BANK3_1V8_PINS.has(digits)) {
+    return { bank: 3, siliconBank: 3, voltage: '1.8V', ioStandard: 'LVCMOS18' };
+  }
+  if (BANK0_3V3_PINS.has(digits)) {
+    return { bank: 1, siliconBank: 0, voltage: '3.3V', ioStandard: 'LVCMOS33' };
+  }
+  if (BANK1_3V3_PINS.has(digits)) {
+    return { bank: 1, siliconBank: 1, voltage: '3.3V', ioStandard: 'LVCMOS33' };
+  }
+  if (BANK2_3V3_PINS.has(digits)) {
+    return { bank: 2, siliconBank: 2, voltage: '3.3V', ioStandard: 'LVCMOS33' };
+  }
+  return { bank: 2, siliconBank: 2, voltage: '3.3V', ioStandard: 'LVCMOS33' };
+}
+
 /** Real Sipeed Tang Nano 9K (GW1NR-LV9QN88PC6/I5) onboard & header GPIO pins */
 export const TANG_NANO_9K_ALL_PINS: SelectOption[] = [
-  // Onboard buttons (LVCMOS18)
-  { value: '3', label: '3 (Btn S1 · LVCMOS18)' },
-  { value: '4', label: '4 (Btn S2 · LVCMOS18)' },
-  // Onboard active-low LEDs (LVCMOS18)
-  { value: '10', label: '10 (LED0 · LVCMOS18)' },
-  { value: '11', label: '11 (LED1 · LVCMOS18)' },
-  { value: '13', label: '13 (LED2 · LVCMOS18)' },
-  { value: '14', label: '14 (LED3 · LVCMOS18)' },
-  { value: '15', label: '15 (LED4 · LVCMOS18)' },
-  { value: '16', label: '16 (LED5 · LVCMOS18)' },
-  // Onboard BL702 USB-UART (LVCMOS33)
-  { value: '17', label: '17 (UART TX · LVCMOS33)' },
-  { value: '18', label: '18 (UART RX · LVCMOS33)' },
-  // Header GPIOs (LVCMOS33)
-  { value: '25', label: '25 (Header · LVCMOS33)' },
-  { value: '26', label: '26 (Header · LVCMOS33)' },
-  { value: '27', label: '27 (Header · LVCMOS33)' },
-  { value: '28', label: '28 (Header · LVCMOS33)' },
-  { value: '29', label: '29 (Header · LVCMOS33)' },
-  { value: '30', label: '30 (Header · LVCMOS33)' },
-  { value: '31', label: '31 (Header · LVCMOS33)' },
-  { value: '32', label: '32 (Header · LVCMOS33)' },
-  { value: '33', label: '33 (Header · LVCMOS33)' },
-  { value: '34', label: '34 (Header · LVCMOS33)' },
-  { value: '35', label: '35 (Header · LVCMOS33)' },
-  { value: '36', label: '36 (Header · LVCMOS33)' },
-  { value: '37', label: '37 (Header · LVCMOS33)' },
-  { value: '38', label: '38 (Header · LVCMOS33)' },
-  { value: '39', label: '39 (Header · LVCMOS33)' },
-  { value: '40', label: '40 (Header · LVCMOS33)' },
-  { value: '41', label: '41 (Header · LVCMOS33)' },
-  { value: '42', label: '42 (Header · LVCMOS33)' },
-  { value: '48', label: '48 (Header · LVCMOS33)' },
-  { value: '49', label: '49 (Header · LVCMOS33)' },
-  { value: '51', label: '51 (Header · LVCMOS33)' },
-  { value: '53', label: '53 (Header · LVCMOS33)' },
-  { value: '54', label: '54 (Header · LVCMOS33)' },
-  { value: '55', label: '55 (Header · LVCMOS33)' },
-  { value: '56', label: '56 (Header · LVCMOS33)' },
-  { value: '57', label: '57 (Header · LVCMOS33)' },
-  { value: '68', label: '68 (Header · LVCMOS33)' },
-  { value: '69', label: '69 (Header · LVCMOS33)' },
-  { value: '70', label: '70 (Header · LVCMOS33)' },
-  { value: '71', label: '71 (Header · LVCMOS33)' },
-  { value: '72', label: '72 (Header · LVCMOS33)' },
-  { value: '73', label: '73 (Header · LVCMOS33)' },
-  { value: '74', label: '74 (Header · LVCMOS33)' },
-  { value: '75', label: '75 (Header · LVCMOS33)' },
-  { value: '76', label: '76 (Header · LVCMOS33)' },
-  { value: '77', label: '77 (Header · LVCMOS33)' },
+  // Onboard buttons — Bank 3 (1.8V, LVCMOS18)
+  { value: '3', label: '3 (Btn S1 · Bank 3 · LVCMOS18)' },
+  { value: '4', label: '4 (Btn S2 · Bank 3 · LVCMOS18)' },
+  // Onboard active-low LEDs — Bank 3 (1.8V, LVCMOS18)
+  { value: '10', label: '10 (LED0 · Bank 3 · LVCMOS18)' },
+  { value: '11', label: '11 (LED1 · Bank 3 · LVCMOS18)' },
+  { value: '13', label: '13 (LED2 · Bank 3 · LVCMOS18)' },
+  { value: '14', label: '14 (LED3 · Bank 3 · LVCMOS18)' },
+  { value: '15', label: '15 (LED4 · Bank 3 · LVCMOS18)' },
+  { value: '16', label: '16 (LED5 · Bank 3 · LVCMOS18)' },
+  // Onboard BL702 USB-UART — Bank 2 (3.3V, LVCMOS33)
+  { value: '17', label: '17 (UART TX · Bank 2 · LVCMOS33)' },
+  { value: '18', label: '18 (UART RX · Bank 2 · LVCMOS33)' },
+  // Header GPIOs — Bank 2 (3.3V, LVCMOS33)
+  { value: '25', label: '25 (Header · Bank 2 · LVCMOS33)' },
+  { value: '26', label: '26 (Header · Bank 2 · LVCMOS33)' },
+  { value: '27', label: '27 (Header · Bank 2 · LVCMOS33)' },
+  { value: '28', label: '28 (Header · Bank 2 · LVCMOS33)' },
+  { value: '29', label: '29 (Header · Bank 2 · LVCMOS33)' },
+  { value: '30', label: '30 (Header · Bank 2 · LVCMOS33)' },
+  { value: '31', label: '31 (Header · Bank 2 · LVCMOS33)' },
+  { value: '32', label: '32 (Header · Bank 2 · LVCMOS33)' },
+  { value: '33', label: '33 (Header · Bank 2 · LVCMOS33)' },
+  { value: '34', label: '34 (Header · Bank 2 · LVCMOS33)' },
+  { value: '35', label: '35 (Header · Bank 2 · LVCMOS33)' },
+  { value: '36', label: '36 (TF SCLK · Bank 2 · LVCMOS33)' },
+  { value: '37', label: '37 (TF MOSI · Bank 2 · LVCMOS33)' },
+  { value: '38', label: '38 (TF CS · Bank 2 · LVCMOS33)' },
+  { value: '39', label: '39 (TF MISO · Bank 2 · LVCMOS33)' },
+  { value: '40', label: '40 (Header · Bank 2 · LVCMOS33)' },
+  { value: '41', label: '41 (Header · Bank 2 · LVCMOS33)' },
+  { value: '42', label: '42 (Header · Bank 2 · LVCMOS33)' },
+  // Bank 1 (3.3V, LVCMOS33) — excludes clk27 (52) and SPI Flash (59-62)
+  { value: '47', label: '47 (SPILCD RST · Bank 1 · LVCMOS33)' },
+  { value: '48', label: '48 (SPILCD CS · Bank 1 · LVCMOS33)' },
+  { value: '49', label: '49 (SPILCD RS · Bank 1 · LVCMOS33)' },
+  { value: '51', label: '51 (Header · Bank 1 · LVCMOS33)' },
+  { value: '53', label: '53 (Header · Bank 1 · LVCMOS33)' },
+  { value: '54', label: '54 (Header · Bank 1 · LVCMOS33)' },
+  { value: '55', label: '55 (Header · Bank 1 · LVCMOS33)' },
+  { value: '56', label: '56 (Header · Bank 1 · LVCMOS33)' },
+  { value: '57', label: '57 (Header · Bank 1 · LVCMOS33)' },
+  { value: '63', label: '63 (RGB INIT · Bank 1 · LVCMOS33)' },
+  // Bank 1 / die Bank 0 (3.3V, LVCMOS33) — HDMI / RGB data / SPILCD CLK & DIN
+  { value: '68', label: '68 (HDMI CKN / G4 · Bank 1/B0 · LVCMOS33)' },
+  { value: '69', label: '69 (HDMI CKP / G3 · Bank 1/B0 · LVCMOS33)' },
+  { value: '70', label: '70 (HDMI D0N / G2 · Bank 1/B0 · LVCMOS33)' },
+  { value: '71', label: '71 (HDMI D0P / R7 · Bank 1/B0 · LVCMOS33)' },
+  { value: '72', label: '72 (HDMI D1N / R6 · Bank 1/B0 · LVCMOS33)' },
+  { value: '73', label: '73 (HDMI D1P / R5 · Bank 1/B0 · LVCMOS33)' },
+  { value: '74', label: '74 (HDMI D2N / R4 · Bank 1/B0 · LVCMOS33)' },
+  { value: '75', label: '75 (HDMI D2P / R3 · Bank 1/B0 · LVCMOS33)' },
+  { value: '76', label: '76 (SPILCD CLK · Bank 1/B0 · LVCMOS33)' },
+  { value: '77', label: '77 (SPILCD DIN · Bank 1/B0 · LVCMOS33)' },
+  // Upper Right Header — Bank 3 (1.8V, LVCMOS18)
+  { value: '79', label: '79 (Header 1.8V · Bank 3 · LVCMOS18)' },
+  { value: '80', label: '80 (Header 1.8V · Bank 3 · LVCMOS18)' },
+  { value: '81', label: '81 (Header 1.8V · Bank 3 · LVCMOS18)' },
+  { value: '82', label: '82 (Header 1.8V · Bank 3 · LVCMOS18)' },
+  { value: '83', label: '83 (Header 1.8V · Bank 3 · LVCMOS18)' },
+  { value: '84', label: '84 (Header 1.8V · Bank 3 · LVCMOS18)' },
+  { value: '85', label: '85 (Header 1.8V · Bank 3 · LVCMOS18)' },
+  { value: '86', label: '86 (RGB BL 1.8V · Bank 3 · LVCMOS18)' },
 ];
 
 export const TANG_NANO_9K_LED_PIN_OPTIONS: SelectOption[] = [
-  { value: '10', label: '10 (LED0 · LVCMOS18)' },
-  { value: '11', label: '11 (LED1 · LVCMOS18)' },
-  { value: '13', label: '13 (LED2 · LVCMOS18)' },
-  { value: '14', label: '14 (LED3 · LVCMOS18)' },
-  { value: '15', label: '15 (LED4 · LVCMOS18)' },
-  { value: '16', label: '16 (LED5 · LVCMOS18)' },
-  { value: '25', label: '25 (Header · LVCMOS33)' },
-  { value: '26', label: '26 (Header · LVCMOS33)' },
-  { value: '27', label: '27 (Header · LVCMOS33)' },
-  { value: '28', label: '28 (Header · LVCMOS33)' },
-  { value: '29', label: '29 (Header · LVCMOS33)' },
-  { value: '30', label: '30 (Header · LVCMOS33)' },
+  { value: '10', label: '10 (LED0 · Bank 3 · LVCMOS18)' },
+  { value: '11', label: '11 (LED1 · Bank 3 · LVCMOS18)' },
+  { value: '13', label: '13 (LED2 · Bank 3 · LVCMOS18)' },
+  { value: '14', label: '14 (LED3 · Bank 3 · LVCMOS18)' },
+  { value: '15', label: '15 (LED4 · Bank 3 · LVCMOS18)' },
+  { value: '16', label: '16 (LED5 · Bank 3 · LVCMOS18)' },
+  { value: '25', label: '25 (Header · Bank 2 · LVCMOS33)' },
+  { value: '26', label: '26 (Header · Bank 2 · LVCMOS33)' },
+  { value: '27', label: '27 (Header · Bank 2 · LVCMOS33)' },
+  { value: '28', label: '28 (Header · Bank 2 · LVCMOS33)' },
+  { value: '29', label: '29 (Header · Bank 2 · LVCMOS33)' },
+  { value: '30', label: '30 (Header · Bank 2 · LVCMOS33)' },
 ];
 
 export const TANG_NANO_9K_BTN_PIN_OPTIONS: SelectOption[] = [
-  { value: '3', label: '3 (Btn S1 · LVCMOS18)' },
-  { value: '4', label: '4 (Btn S2 · LVCMOS18)' },
-  { value: '25', label: '25 (Header · LVCMOS33)' },
-  { value: '26', label: '26 (Header · LVCMOS33)' },
-  { value: '27', label: '27 (Header · LVCMOS33)' },
-  { value: '28', label: '28 (Header · LVCMOS33)' },
-  { value: '29', label: '29 (Header · LVCMOS33)' },
-  { value: '30', label: '30 (Header · LVCMOS33)' },
-  { value: '31', label: '31 (Header · LVCMOS33)' },
+  { value: '3', label: '3 (Btn S1 · Bank 3 · LVCMOS18)' },
+  { value: '4', label: '4 (Btn S2 · Bank 3 · LVCMOS18)' },
+  { value: '25', label: '25 (Header · Bank 2 · LVCMOS33)' },
+  { value: '26', label: '26 (Header · Bank 2 · LVCMOS33)' },
+  { value: '27', label: '27 (Header · Bank 2 · LVCMOS33)' },
+  { value: '28', label: '28 (Header · Bank 2 · LVCMOS33)' },
+  { value: '29', label: '29 (Header · Bank 2 · LVCMOS33)' },
+  { value: '30', label: '30 (Header · Bank 2 · LVCMOS33)' },
+  { value: '31', label: '31 (Header · Bank 2 · LVCMOS33)' },
 ];
-
-export const TANG_NANO_9K_LVCMOS18_PINS = new Set(['3', '4', '10', '11', '13', '14', '15', '16']);
 
 const IRQ_OPTIONS: SelectOption[] = Array.from({ length: 8 }, (_, i) => ({
   value: `IRQ ${i}`,
@@ -458,6 +518,16 @@ export function getPropertySelectSchema(
     // ---- PWM ----
     case 'Period Width':
     case 'Resolution':
+      if (blockType === 'spi_lcd_st7789') {
+        return {
+          valueType: 'string',
+          options: [
+            { value: '135x240 (1.14" IPS)', label: '135×240 (1.14" Sipeed SP-LCD)' },
+            { value: '240x240 (1.3" IPS)', label: '240×240 (1.3" IPS)' },
+            { value: '240x320 (2.0" IPS)', label: '240×320 (2.0" IPS)' },
+          ],
+        };
+      }
       return {
         valueType: 'string',
         options: ['8-bit', '12-bit', '16-bit', '24-bit', '32-bit'].map((v) => ({
@@ -616,9 +686,40 @@ export function getPropertySelectSchema(
           ],
         };
       }
+      if (blockType === 'rgb_lcd_40pin') {
+        return {
+          valueType: 'string',
+          options: [
+            { value: 'Colorbars', label: 'Colorbars (Test Pattern)' },
+            { value: 'Solid Color', label: 'Solid Color Fill (CSR)' },
+            { value: 'Checker Grid', label: 'Checker / Grid Test' },
+            { value: 'Border + Crosshair', label: 'Border + Crosshair' },
+          ],
+        };
+      }
+      if (blockType === 'spi_lcd_st7789') {
+        return {
+          valueType: 'string',
+          options: [
+            { value: 'RGB Stripes', label: 'RGB Stripes (Blue / Green / Red)' },
+            { value: 'Colorbars', label: 'Colorbars (8-color)' },
+            { value: 'Solid Color', label: 'Solid Color Fill (CSR)' },
+            { value: 'Checker Grid', label: 'Checker / Grid Test' },
+          ],
+        };
+      }
       return null;
 
     case 'Timings':
+      if (blockType === 'rgb_lcd_40pin') {
+        return {
+          valueType: 'string',
+          options: [
+            { value: '480x272@60Hz (4.3" TN)', label: '480×272 @ 60Hz (4.3" TN, 9 MHz)' },
+            { value: '800x480@60Hz (5" TN)', label: '800×480 @ 60Hz (5" TN, 33 MHz)' },
+          ],
+        };
+      }
       return {
         valueType: 'string',
         options: [
@@ -627,13 +728,77 @@ export function getPropertySelectSchema(
         ],
       };
 
+    case 'Color Format':
+      return {
+        valueType: 'string',
+        options: [
+          { value: 'RGB565 (16-bit)', label: 'RGB565 (16-bit, Tang Nano 9K)' },
+        ],
+      };
+
+    case 'Backlight':
+      return {
+        valueType: 'string',
+        options: [
+          { value: 'On (P86 High)', label: 'On (P86 High)' },
+          { value: 'Off (CSR Controlled)', label: 'Off (CSR Controlled)' },
+        ],
+      };
+
+    case 'Sync Polarity':
+      return {
+        valueType: 'string',
+        options: [
+          { value: 'Active Low', label: 'Active Low (Standard TN)' },
+          { value: 'Active High', label: 'Active High' },
+        ],
+      };
+
     case 'SPI Clock (MHz)':
+      if (blockType === 'spi_lcd_st7789') {
+        return {
+          valueType: 'number',
+          options: [4, 8, 12, 18, 27].map((v) => ({
+            value: String(v),
+            label: `${v} MHz`,
+          })),
+        };
+      }
       return {
         valueType: 'number',
         options: [1, 2, 4, 8, 12].map((v) => ({
           value: String(v),
           label: `${v} MHz`,
         })),
+      };
+
+    case 'Driver IC':
+      return {
+        valueType: 'string',
+        options: [
+          { value: 'ST7789V / ST7789VW', label: 'ST7789V / ST7789VW' },
+          { value: 'ST7789P3', label: 'ST7789P3' },
+        ],
+      };
+
+    case 'Rotation':
+      return {
+        valueType: 'string',
+        options: [
+          { value: 'Landscape (240×135)', label: 'Landscape (240×135)' },
+          { value: 'Portrait (135×240)', label: 'Portrait (135×240)' },
+          { value: 'Landscape Flipped', label: 'Landscape Flipped (180°)' },
+          { value: 'Portrait Flipped', label: 'Portrait Flipped (180°)' },
+        ],
+      };
+
+    case 'Color Inversion':
+      return {
+        valueType: 'string',
+        options: [
+          { value: 'On (IPS Standard)', label: 'On (IPS Standard · INVON 0x21)' },
+          { value: 'Off', label: 'Off (INVOFF 0x20)' },
+        ],
       };
 
     case 'Sample Rate':
