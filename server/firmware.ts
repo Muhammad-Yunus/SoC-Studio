@@ -185,6 +185,12 @@ export interface FirmwareSoCParams {
   romSizeBytes: number;
   sramSizeBytes: number;
   sramBaseHex: string;
+  sramBaseNum: number;
+  fwLoadAddrHex: string;
+  fwLoadAddrNum: number;
+  fwMaxSizeBytes: number;
+  biosSramEndHex: string | null;
+  biosSramEndNum: number | null;
   romBaseHex: string;
   csrBaseHex: string;
   uartBaseHex: string;
@@ -196,11 +202,140 @@ export interface FirmwareSoCParams {
   pwmBaseHex: string | null;
 }
 
+function alignUp(val: number, align: number): number {
+  return Math.ceil(val / align) * align;
+}
+
+function alignDown(val: number, align: number): number {
+  return Math.floor(val / align) * align;
+}
+
+function formatHex8(val: number): string {
+  return `0x${(val >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+/** Read ELF32 e_entry (returns null if buffer is not a valid little-endian ELF32). */
+export function readElf32Entry(buf: Buffer): number | null {
+  if (
+    buf.length < 52 ||
+    buf[0] !== 0x7f ||
+    buf[1] !== 0x45 ||
+    buf[2] !== 0x4c ||
+    buf[3] !== 0x46 ||
+    buf[4] !== 1 ||
+    buf[5] !== 1
+  ) {
+    return null;
+  }
+  return buf.readUInt32LE(24) >>> 0;
+}
+
+/**
+ * Scan a LiteX BIOS ELF32 for writable SHF_ALLOC|SHF_WRITE sections (or PT_LOAD PF_W
+ * segments as fallback) located inside [sramBase, sramBase + sramSize).
+ * Returns the highest occupied byte address (exclusive), or null if none found.
+ */
+export function readElf32SramEnd(buf: Buffer, sramBase: number, sramSize: number): number | null {
+  if (readElf32Entry(buf) === null) return null;
+  const sramEndLimit = (sramBase + sramSize) >>> 0;
+  let maxEnd: number | null = null;
+
+  const shOff = buf.readUInt32LE(32);
+  const shEntSize = buf.readUInt16LE(46);
+  const shNum = buf.readUInt16LE(48);
+  const SHF_WRITE = 0x1;
+  const SHF_ALLOC = 0x2;
+
+  if (shOff > 0 && shEntSize >= 40 && shNum > 0) {
+    for (let i = 0; i < shNum; i++) {
+      const off = shOff + i * shEntSize;
+      if (off + 24 > buf.length) break;
+      const shFlags = buf.readUInt32LE(off + 8);
+      const shAddr = buf.readUInt32LE(off + 12) >>> 0;
+      const shSize = buf.readUInt32LE(off + 20) >>> 0;
+      if (shSize === 0) continue;
+      if ((shFlags & (SHF_WRITE | SHF_ALLOC)) !== (SHF_WRITE | SHF_ALLOC)) continue;
+      if (shAddr >= sramBase && shAddr < sramEndLimit) {
+        const end = Math.min(sramEndLimit, (shAddr + shSize) >>> 0);
+        if (maxEnd === null || end > maxEnd) maxEnd = end;
+      }
+    }
+  }
+
+  if (maxEnd !== null) return maxEnd;
+
+  // Fallback to writable PT_LOAD segments (useful if section headers were stripped)
+  const phOff = buf.readUInt32LE(28);
+  const phEntSize = buf.readUInt16LE(42);
+  const phNum = buf.readUInt16LE(44);
+  const PT_LOAD = 1;
+  const PF_W = 0x2;
+  if (phOff > 0 && phEntSize >= 32 && phNum > 0) {
+    for (let i = 0; i < phNum; i++) {
+      const off = phOff + i * phEntSize;
+      if (off + 28 > buf.length) break;
+      const pType = buf.readUInt32LE(off);
+      const pVaddr = buf.readUInt32LE(off + 8) >>> 0;
+      const pMemSz = buf.readUInt32LE(off + 20) >>> 0;
+      const pFlags = buf.readUInt32LE(off + 24);
+      if (pType !== PT_LOAD || pMemSz === 0 || (pFlags & PF_W) === 0) continue;
+      if (pVaddr >= sramBase && pVaddr < sramEndLimit) {
+        const end = Math.min(sramEndLimit, (pVaddr + pMemSz) >>> 0);
+        if (maxEnd === null || end > maxEnd) maxEnd = end;
+      }
+    }
+  }
+  return maxEnd;
+}
+
+/**
+ * Compute a safe SRAM load window for LiteX serialboot when running without DRAM.
+ * LiteX BIOS places its live .data/.bss at the bottom of SRAM (0x01000000+) and its
+ * stack at the top of SRAM downward. Uploading firmware.bin directly to 0x01000000
+ * overwrites live BIOS globals mid-transfer and crashes serialboot (~byte 256 / 40-46%).
+ */
+export function computeSafeFirmwareLoadRegion(
+  sramBase: number,
+  sramSize: number,
+  biosSramEnd: number | null,
+): { loadAddr: number; maxSizeBytes: number } {
+  const sramEnd = (sramBase + sramSize) >>> 0;
+  // Large external RAM (>= 1 MiB) does not host BIOS globals
+  if (sramSize >= 0x100000 && biosSramEnd === null) {
+    return { loadAddr: sramBase >>> 0, maxSizeBytes: sramSize };
+  }
+  const stackGuard = Math.min(0x800, Math.max(0x400, Math.floor(sramSize / 8)));
+  let loadOffset: number;
+  if (biosSramEnd !== null && biosSramEnd > sramBase && biosSramEnd < sramEnd) {
+    loadOffset = alignUp((biosSramEnd - sramBase) + 0x400, 0x100);
+    loadOffset = Math.max(0x800, loadOffset);
+  } else {
+    // Safe fallback when bios.elf isn't available yet: reserve lower half (up to 8 KiB) for BIOS
+    loadOffset = alignDown(Math.min(0x2000, Math.floor(sramSize / 2)), 0x100);
+  }
+
+  let loadAddr = (sramBase + loadOffset) >>> 0;
+  let maxSizeBytes = sramEnd - stackGuard - loadAddr;
+
+  // Gracefully tighten guard margins if SRAM is tiny or BIOS .bss is unusually large
+  if (maxSizeBytes < 0x800 && biosSramEnd !== null && biosSramEnd > sramBase && biosSramEnd < sramEnd) {
+    const tightOffset = alignUp((biosSramEnd - sramBase) + 0x200, 0x100);
+    loadAddr = (sramBase + tightOffset) >>> 0;
+    maxSizeBytes = sramEnd - 0x200 - loadAddr;
+  }
+  if (maxSizeBytes < 0x400) {
+    loadAddr = sramBase >>> 0;
+    maxSizeBytes = sramSize;
+  }
+  return { loadAddr, maxSizeBytes };
+}
+
 export function extractSoCParams(
   project: Project,
   blocks: SchematicBlock[],
   _pinMappings: PinMapping[],
   realMap?: ParsedLitexMemoryMap | null,
+  biosSramEndNum: number | null = null,
 ): FirmwareSoCParams {
   const safeSlug = sanitizeIdentifier(project.slug, 'litex_tang_nano9k_picorv');
   const cpuBlock = blocks.find((b) => b.blockType === 'picorv32' || b.blockType === 'vexriscv');
@@ -230,6 +365,18 @@ export function extractSoCParams(
     realMap?.romBaseHex ?? sanitizeHexAddress(romBlock?.properties['Base Address'], '0x00000000');
   const sramBaseHex =
     realMap?.sramBaseHex ?? sanitizeHexAddress(sramBlock?.properties['Base Address'], '0x01000000');
+  const sramBaseNum = (parseInt(sramBaseHex, 16) || 0x01000000) >>> 0;
+  const safeBiosEnd =
+    biosSramEndNum !== null && biosSramEndNum > sramBaseNum && biosSramEndNum < sramBaseNum + sramSizeBytes
+      ? biosSramEndNum
+      : null;
+  const { loadAddr: fwLoadAddrNum, maxSizeBytes: fwMaxSizeBytes } = computeSafeFirmwareLoadRegion(
+    sramBaseNum,
+    sramSizeBytes,
+    safeBiosEnd,
+  );
+  const fwLoadAddrHex = formatHex8(fwLoadAddrNum);
+  const biosSramEndHex = safeBiosEnd !== null ? formatHex8(safeBiosEnd) : null;
   const csrBaseHex = realMap?.csrBaseHex ?? '0x82000000';
 
   const uartBlock = blocks.find((b) => b.blockType === 'uart');
@@ -269,6 +416,12 @@ export function extractSoCParams(
     romSizeBytes,
     sramSizeBytes,
     sramBaseHex,
+    sramBaseNum,
+    fwLoadAddrHex,
+    fwLoadAddrNum,
+    fwMaxSizeBytes,
+    biosSramEndHex,
+    biosSramEndNum: safeBiosEnd,
     romBaseHex,
     csrBaseHex,
     uartBaseHex,
@@ -301,6 +454,8 @@ export function generateSocConfigHeader(params: FirmwareSoCParams): string {
 #define SOC_ROM_SIZE        ${romHex}UL
 #define SOC_SRAM_BASE       ${params.sramBaseHex}UL
 #define SOC_SRAM_SIZE       ${sramHex}UL
+#define SOC_FW_LOAD_BASE    ${params.fwLoadAddrHex}UL
+#define SOC_FW_MAX_SIZE     0x${params.fwMaxSizeBytes.toString(16).toUpperCase()}UL
 #define SOC_CSR_BASE        ${params.csrBaseHex}UL
 
 /* Default peripheral base addresses (synced automatically from real LiteX mem.h / csr.h) */
@@ -502,15 +657,22 @@ export function generateFallbackCsrHeader(params: FirmwareSoCParams): string {
 }
 
 export function generateLinkerScript(params: FirmwareSoCParams): string {
-  const sramHex = `0x${params.sramSizeBytes.toString(16)}`;
-  return `/* Bare-metal SRAM linker script for ${params.safeSlug} (${Math.round(params.sramSizeBytes / 1024)} KiB SRAM) */
+  const fwLenHex = `0x${params.fwMaxSizeBytes.toString(16)}`;
+  const stackTopHex = formatHex8(params.sramBaseNum + params.sramSizeBytes - 4);
+  const biosNote = params.biosSramEndHex
+    ? `BIOS .data/.bss ends at ${params.biosSramEndHex}`
+    : `lower ${Math.round((params.fwLoadAddrNum - params.sramBaseNum) / 1024)} KiB reserved for BIOS .data/.bss`;
+  return `/* Bare-metal SRAM linker script for ${params.safeSlug} (${Math.round(params.sramSizeBytes / 1024)} KiB SRAM)
+ * Safe serialboot load window: ${params.fwLoadAddrHex} (max ${Math.round(params.fwMaxSizeBytes / 1024)} KiB)
+ * Leaves running LiteX BIOS untouched during SFL UART upload (${biosNote}).
+ */
 OUTPUT_FORMAT("elf32-littleriscv")
 OUTPUT_ARCH(riscv)
 ENTRY(_start)
 
 MEMORY
 {
-    sram : ORIGIN = ${params.sramBaseHex}, LENGTH = ${sramHex}
+    sram : ORIGIN = ${params.fwLoadAddrHex}, LENGTH = ${fwLenHex}
 }
 
 SECTIONS
@@ -542,7 +704,8 @@ SECTIONS
         _ebss = .;
     } > sram
 
-    PROVIDE(_fstack = ORIGIN(sram) + LENGTH(sram) - 4);
+    /* After SFL_CMD_JUMP enters _start, firmware owns all of SRAM */
+    PROVIDE(_fstack = ${stackTopHex});
 }
 `;
 }
@@ -580,7 +743,7 @@ export function generateDefaultMainC(params: FirmwareSoCParams): string {
  * Target: Sipeed Tang Nano 9K (${params.cpuType.toUpperCase()} @ ${params.sysClkMHz} MHz, ${Math.round(params.sramSizeBytes / 1024)} KiB SRAM)
  *
  * Upload without re-synthesizing FPGA:
- *   litex_term --serial-boot --kernel firmware.bin --kernel-adr ${params.sramBaseHex} --safe --speed ${params.baudRate} COM26
+ *   litex_term --serial-boot --kernel firmware.bin --kernel-adr ${params.fwLoadAddrHex} --safe --speed ${params.baudRate} COM26
  */
 
 #include <stdint.h>
@@ -697,7 +860,7 @@ $(TARGET).bin: $(TARGET).elf
 \t$(OBJCOPY) -O binary $< $@
 
 upload: $(TARGET).bin
-\tlitex_term --serial-boot --kernel $< --kernel-adr ${params.sramBaseHex} --safe --speed ${params.baudRate} COM26
+\tlitex_term --serial-boot --kernel $< --kernel-adr ${params.fwLoadAddrHex} --safe --speed ${params.baudRate} COM26
 
 clean:
 \trm -rf build
@@ -710,8 +873,9 @@ export function generateDefaultFirmwareFiles(
   pinMappings: PinMapping[],
   realGeneratedHeaders?: Record<string, string> | null,
   realMap?: ParsedLitexMemoryMap | null,
+  biosSramEndNum: number | null = null,
 ): FirmwareFile[] {
-  const params = extractSoCParams(project, blocks, pinMappings, realMap);
+  const params = extractSoCParams(project, blocks, pinMappings, realMap, biosSramEndNum);
   const realCsr = realGeneratedHeaders?.['csr.h'];
   const realSoc = realGeneratedHeaders?.['soc.h'];
   const realMem = realGeneratedHeaders?.['mem.h'];

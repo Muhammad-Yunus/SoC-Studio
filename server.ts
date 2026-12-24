@@ -77,6 +77,8 @@ import {
   parseGccDiagnostics,
   parseLitexMemoryMap,
   parseSizeOutput,
+  readElf32Entry,
+  readElf32SramEnd,
   validateFirmwarePath,
   type ParsedLitexMemoryMap,
 } from './server/firmware.ts';
@@ -747,6 +749,38 @@ function findRealLitexGeneratedHeaders(
   return null;
 }
 
+function findBiosSramEnd(
+  projectId: number,
+  slug: string,
+  parsedMap?: ParsedLitexMemoryMap | null,
+): number | null {
+  const safeSlug = sanitizeIdentifier(slug, 'project');
+  const projectDir = resolveSafeWorkspacePath(getWorkspaceRoot(), safeSlug);
+  const candidates = [
+    path.join(projectDir, 'build', 'sipeed_tang_nano_9k', 'software', 'bios', 'bios.elf'),
+  ];
+  if (IS_WINDOWS) {
+    const homeDriveRoot = path.parse(os.homedir()).root;
+    candidates.push(
+      path.join(homeDriveRoot, 'ecs_b', `p${projectId}`, 'software', 'bios', 'bios.elf'),
+      path.join(os.homedir(), '.eb', `p${projectId}`, 'software', 'bios', 'bios.elf'),
+    );
+  }
+  const sramBase = parsedMap?.sramBaseHex ? (parseInt(parsedMap.sramBaseHex, 16) || 0x01000000) >>> 0 : 0x01000000;
+  const sramSize = parsedMap?.sramSizeBytes ?? 16384;
+  for (const elfPath of candidates) {
+    if (!fs.existsSync(elfPath)) continue;
+    try {
+      const buf = fs.readFileSync(elfPath);
+      const end = readElf32SramEnd(buf, sramBase, sramSize);
+      if (end !== null) return end;
+    } catch {
+      // ignore unreadable bios.elf
+    }
+  }
+  return null;
+}
+
 function overlayRealAddressesOnBlocks(
   blocks: SchematicBlock[],
   parsedMap: ParsedLitexMemoryMap | null | undefined,
@@ -866,8 +900,19 @@ function patchStaleLinkerIfNeeded(
       readonly: false,
     };
   }
-  const staleOriginRe = /ORIGIN\s*=\s*0x10000000/i;
-  if (staleOriginRe.test(linkerFile.content) && params.sramBaseHex.toLowerCase() !== '0x10000000') {
+  const originMatch = /ORIGIN\s*=\s*(0x[0-9a-fA-F]+)/i.exec(linkerFile.content);
+  if (!originMatch) return null;
+  const originNum = parseInt(originMatch[1], 16) >>> 0;
+  const isAncientOrigin = originMatch[1].toLowerCase() === '0x10000000' && params.sramBaseHex.toLowerCase() !== '0x10000000';
+  const overlapsSramBase = originNum === params.sramBaseNum && params.fwLoadAddrNum > params.sramBaseNum;
+  const overlapsBiosBss =
+    params.biosSramEndNum !== null &&
+    originNum >= params.sramBaseNum &&
+    originNum < params.biosSramEndNum;
+  if (isAncientOrigin || overlapsSramBase || overlapsBiosBss) {
+    console.info(
+      `[SDK] Patching linker.ld ORIGIN ${originMatch[1]} -> ${params.fwLoadAddrHex} (avoid live LiteX BIOS SRAM overlap${params.biosSramEndHex ? `; BIOS ends ${params.biosSramEndHex}` : ''}).`,
+    );
     return {
       ...linkerFile,
       content: generateLinkerScript(params),
@@ -880,6 +925,7 @@ function ensureFirmwareSeeded(projectId: number): { files: FirmwareFile[]; using
   const canvas = getProjectCanvas(projectId);
   if (!canvas) return null;
   const realGenerated = findRealLitexGeneratedHeaders(projectId, canvas.project.slug);
+  const biosSramEnd = findBiosSramEnd(projectId, canvas.project.slug, realGenerated?.parsedMap ?? null);
   let files = listFirmwareFiles(projectId);
   if (files.length === 0) {
     const defaults = generateDefaultFirmwareFiles(
@@ -888,18 +934,20 @@ function ensureFirmwareSeeded(projectId: number): { files: FirmwareFile[]; using
       canvas.pinMappings,
       realGenerated?.headers ?? null,
       realGenerated?.parsedMap ?? null,
+      biosSramEnd,
     );
     for (const f of defaults) {
       upsertFirmwareFile(projectId, f);
     }
     files = listFirmwareFiles(projectId);
   } else {
-    // Backfill newly added readonly support headers & fix stale 0x10000000 linker origin for existing projects
+    // Backfill newly added readonly support headers & fix stale/BIOS-overlapping linker origin for existing projects
     const params = extractSoCParams(
       canvas.project,
       canvas.blocks,
       canvas.pinMappings,
       realGenerated?.parsedMap ?? null,
+      biosSramEnd,
     );
     const supportHeaders = buildSyncedSupportHeaders(params, realGenerated);
     const existingByPath = new Map(files.map((f) => [f.path, f]));
@@ -2604,11 +2652,13 @@ async function startServer() {
       }
       ensureFirmwareSeeded(id);
       const realGenerated = findRealLitexGeneratedHeaders(id, canvas.project.slug);
+      const biosSramEnd = findBiosSramEnd(id, canvas.project.slug, realGenerated?.parsedMap ?? null);
       const params = extractSoCParams(
         canvas.project,
         canvas.blocks,
         canvas.pinMappings,
         realGenerated?.parsedMap ?? null,
+        biosSramEnd,
       );
 
       const syncedFiles = buildSyncedSupportHeaders(params, realGenerated);
@@ -2632,12 +2682,12 @@ async function startServer() {
       res.json({
         files: listFirmwareFiles(id),
         usingRealCsr: Boolean(realGenerated),
-        sramBaseHex: params.sramBaseHex,
+        sramBaseHex: params.fwLoadAddrHex,
         csrBaseHex: params.csrBaseHex,
-        sramSizeBytes: params.sramSizeBytes,
+        sramSizeBytes: params.fwMaxSizeBytes,
         sourcePath: realGenerated
-          ? `LiteX build output (generated/{${syncedNames}}) | SRAM ${params.sramBaseHex}`
-          : `Tang Nano 9K defaults (SRAM ${params.sramBaseHex}, CSR ${params.csrBaseHex})`,
+          ? `LiteX build output (generated/{${syncedNames}}) | Load ${params.fwLoadAddrHex}`
+          : `Tang Nano 9K defaults (Load ${params.fwLoadAddrHex}, CSR ${params.csrBaseHex})`,
       });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -2677,19 +2727,25 @@ async function startServer() {
       };
 
       const realGenerated = findRealLitexGeneratedHeaders(id, canvas.project.slug);
+      const biosSramEnd = findBiosSramEnd(id, canvas.project.slug, realGenerated?.parsedMap ?? null);
       const params = extractSoCParams(
         canvas.project,
         canvas.blocks,
         canvas.pinMappings,
         realGenerated?.parsedMap ?? null,
+        biosSramEnd,
       );
-      // Always sync latest soc_config.h, system.h, hw/common.h, generated/*.h, and stale linker.ld origin before compiling
+      // Always sync latest soc_config.h, system.h, hw/common.h, generated/*.h, and stale/overlapping linker.ld before compiling
       const syncSet = buildSyncedSupportHeaders(params, realGenerated);
-      const patchedLinker = patchStaleLinkerIfNeeded(
-        listFirmwareFiles(id).find((f) => f.path === 'linker.ld'),
-        params,
-      );
-      if (patchedLinker) syncSet.push(patchedLinker);
+      const existingLinker = listFirmwareFiles(id).find((f) => f.path === 'linker.ld');
+      const patchedLinker = patchStaleLinkerIfNeeded(existingLinker, params);
+      if (patchedLinker) {
+        syncSet.push(patchedLinker);
+        pushLog(
+          'info',
+          `[SDK] Updated linker.ld load address to ${params.fwLoadAddrHex} (avoids overwriting live LiteX BIOS .data/.bss in SRAM${params.biosSramEndHex ? `; BIOS ends ${params.biosSramEndHex}` : ''}).`,
+        );
+      }
       for (const f of syncSet) upsertFirmwareFile(id, f);
       writeFirmwareFilesToDisk(canvas.project.slug, listFirmwareFiles(id));
 
@@ -2717,6 +2773,10 @@ async function startServer() {
       pushLog(
         'info',
         `[SDK] Memory map: ROM ${params.romBaseHex} | SRAM ${params.sramBaseHex} (${Math.round(params.sramSizeBytes / 1024)} KiB) | CSR ${params.csrBaseHex}`,
+      );
+      pushLog(
+        'info',
+        `[SDK] Safe serialboot load: ${params.fwLoadAddrHex} (window ${params.fwMaxSizeBytes} B)${params.biosSramEndHex ? ` [BIOS SRAM ends ${params.biosSramEndHex}]` : ' [reserving lower SRAM for BIOS]'}`,
       );
       pushLog(
         'info',
@@ -2825,15 +2885,15 @@ async function startServer() {
 
       const binSize = fs.existsSync(binPath) ? fs.statSync(binPath).size : 0;
       const sizeRes = await runStep(tools.size, ['build/firmware.elf']);
-      const memory: FirmwareMemoryUsage | undefined = parseSizeOutput(sizeRes.combined, params.sramSizeBytes, binSize);
+      const memory: FirmwareMemoryUsage | undefined = parseSizeOutput(sizeRes.combined, params.fwMaxSizeBytes, binSize);
       if (memory) {
         const pct = ((memory.totalUsed / Math.max(1, memory.sramSize)) * 100).toFixed(1);
         pushLog(
           memory.totalUsed > memory.sramSize ? 'warn' : 'success',
-          `[SDK] firmware.bin ready (${binSize} B) | SRAM used: ${memory.totalUsed} / ${memory.sramSize} B (${pct}%)`,
+          `[SDK] firmware.bin ready (${binSize} B) @ ${params.fwLoadAddrHex} | Window used: ${memory.totalUsed} / ${memory.sramSize} B (${pct}%)`,
         );
       } else {
-        pushLog('success', `[SDK] firmware.bin ready (${binSize} B).`);
+        pushLog('success', `[SDK] firmware.bin ready (${binSize} B) @ ${params.fwLoadAddrHex}.`);
       }
 
       recordBuildJob(id, 'firmware_build', 'succeeded', false, logs);
@@ -2901,6 +2961,44 @@ async function startServer() {
         return;
       }
 
+      const realGenerated = findRealLitexGeneratedHeaders(id, canvas.project.slug);
+      const biosSramEnd = findBiosSramEnd(id, canvas.project.slug, realGenerated?.parsedMap ?? null);
+      const params = extractSoCParams(
+        canvas.project,
+        canvas.blocks,
+        canvas.pinMappings,
+        realGenerated?.parsedMap ?? null,
+        biosSramEnd,
+      );
+
+      // Verify firmware.elf entry address does NOT overlap live LiteX BIOS .data/.bss in SRAM
+      // BEFORE flushing streaming headers so we can return a clean HTTP 422 JSON error.
+      const elfPath = path.join(fwDir, 'build', 'firmware.elf');
+      let elfEntry: number | null = null;
+      if (fs.existsSync(elfPath)) {
+        try {
+          elfEntry = readElf32Entry(fs.readFileSync(elfPath));
+        } catch {
+          elfEntry = null;
+        }
+      }
+      const elfOverlapsBios =
+        elfEntry !== null &&
+        elfEntry >= params.sramBaseNum &&
+        elfEntry < params.sramBaseNum + params.sramSizeBytes &&
+        ((elfEntry === params.sramBaseNum && params.fwLoadAddrNum > params.sramBaseNum) ||
+          (params.biosSramEndNum !== null && elfEntry < params.biosSramEndNum));
+      if (elfOverlapsBios && elfEntry !== null) {
+        const badHex = `0x${(elfEntry >>> 0).toString(16).padStart(8, '0')}`;
+        const biosNote = params.biosSramEndHex ? ` (BIOS .data/.bss ends at ${params.biosSramEndHex})` : '';
+        res.status(422).json({
+          error: `firmware.bin was linked at ${badHex}, which overlaps live LiteX BIOS memory in SRAM${biosNote} and crashes serialboot around byte 256 (40–46%). Click "Build Firmware" to re-link at safe address ${params.fwLoadAddrHex}, then upload again.`,
+        });
+        return;
+      }
+      const kernelAddrHex =
+        elfEntry !== null ? `0x${(elfEntry >>> 0).toString(16).padStart(8, '0')}` : params.fwLoadAddrHex;
+
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
@@ -2923,13 +3021,6 @@ async function startServer() {
         });
       };
 
-      const realGenerated = findRealLitexGeneratedHeaders(id, canvas.project.slug);
-      const params = extractSoCParams(
-        canvas.project,
-        canvas.blocks,
-        canvas.pinMappings,
-        realGenerated?.parsedMap ?? null,
-      );
       const env = buildToolchainEnv();
       const litexTermCandidate = resolveExecutable(['litex_term']);
       const useDirectTerm = path.isAbsolute(litexTermCandidate) && fs.existsSync(litexTermCandidate);
@@ -2958,7 +3049,7 @@ async function startServer() {
         '--kernel',
         binPath,
         '--kernel-adr',
-        params.sramBaseHex,
+        kernelAddrHex,
         '--speed',
         String(baud),
         '--safe',
@@ -2975,7 +3066,7 @@ async function startServer() {
             '--kernel',
             binPath,
             '--kernel-adr',
-            params.sramBaseHex,
+            kernelAddrHex,
             '--chunk-size',
             '32',
             '--sub-chunk',
@@ -3001,12 +3092,12 @@ async function startServer() {
       if (usePacedUploader) {
         pushLog(
           'info',
-          `[UART Upload] Using paced SFL mode (chunk=32B, sub=8B, outstanding=1, --kernel-adr ${params.sramBaseHex}) to avoid Windows BL702 ~296B stall.`,
+          `[UART Upload] Using paced SFL mode (chunk=32B, sub=8B, outstanding=1, --kernel-adr ${kernelAddrHex}, BIOS-safe SRAM window${params.biosSramEndHex ? `; BIOS ends ${params.biosSramEndHex}` : ''}).`,
         );
       } else {
         pushLog(
           'warn',
-          `[UART Upload] server/sfl_upload.py not found (checked ${pacedUploaderCandidates.join(', ')}). Falling back to unpaced litex_term --safe, which commonly stalls at ~46% (~294B) on Windows BL702 + PicoRV32.`,
+          `[UART Upload] server/sfl_upload.py not found (checked ${pacedUploaderCandidates.join(', ')}). Falling back to unpaced litex_term --safe.`,
         );
       }
       pushLog('info', `$ ${path.basename(cmd)} ${args.join(' ')}`);
@@ -3118,7 +3209,7 @@ async function startServer() {
       });
 
       if (code === 0 || finishedByBoot || (uploadCompleted && timedOut)) {
-        pushLog('success', `Firmware uploaded to ${params.sramBaseHex} over ${port}. Serial port released.`);
+        pushLog('success', `Firmware uploaded to ${kernelAddrHex} over ${port}. Serial port released.`);
         writeEvent({ type: 'done', status: 'succeeded' });
       } else {
         pushLog('stderr', `litex_term exited with code ${code}.`);
